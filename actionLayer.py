@@ -39,12 +39,12 @@ KP_POS = np.array([2.0, 2.0, 4.0])
 KD_POS = np.array([1.5, 1.5, 2.5])
 
 # Attitude (inner) PD  [roll, pitch, yaw]
-KP_ATT = np.array([5.0, 5.0, 2.0])
-KD_ATT = np.array([1.5, 1.5, 0.5])
+KP_ATT = np.array([3.5, 3.5, 2.0])
+KD_ATT = np.array([1.0, 1.0, 0.5])
 
 MAX_TILT    = np.radians(20)
 LAND_HEIGHT = 0.15
-LAND_SPEED  = 0.3    # m/s descent rate
+LAND_SPEED  = 0.8    # m/s descent rate
 
 
 # ─────────────────────────────────────────────────────────────────
@@ -138,18 +138,16 @@ class DroneCommands:
         self._hovering = False
         self._pos_sp   = np.array([x, y, z], dtype=float)
         self._run()
-
+        
     def land(self):
         """Descend slowly to the ground then cut motors."""
         self._hovering = False
         pos = self._position()
         if pos[2] > LAND_HEIGHT:
-            # Hold X/Y, only lower Z
-            self._pos_sp[0] = pos[0]
-            self._pos_sp[1] = pos[1]
+            # Lower Z setpoint at fixed rate; keep X/Y setpoint unchanged
             self._pos_sp[2] = max(
                 LAND_HEIGHT,
-                pos[2] - LAND_SPEED * self.model.opt.timestep
+                self._pos_sp[2] - LAND_SPEED * self.model.opt.timestep
             )
             self._run()
         else:
@@ -207,3 +205,41 @@ class DroneCommands:
         forces                     = _allocate(thrust, tau_r, tau_p, tau_y)
         for i, idx in enumerate(self._act):
             self.data.ctrl[idx] = forces[i]
+
+    # ── Incremental movement commands ─────────────────────────────
+
+    def move_forward(self):
+        """Move setpoint +X by 0.1m."""
+        self._pos_sp[0] += 0.1
+        self._hovering = False
+        self._run()
+
+    def move_backward(self):
+        """Move setpoint -X by 0.1m."""
+        self._pos_sp[0] -= 0.1
+        self._hovering = False
+        self._run()
+
+    def move_right(self):
+        """Move setpoint +Y by 0.1m."""
+        self._pos_sp[1] += 0.1
+        self._hovering = False
+        self._run()
+
+    def move_left(self):
+        """Move setpoint -Y by 0.1m."""
+        self._pos_sp[1] -= 0.1
+        self._hovering = False
+        self._run()
+
+    def move_up(self):
+        """Move setpoint +Z by 0.1m."""
+        self._pos_sp[2] += 0.1
+        self._hovering = False
+        self._run()
+
+    def move_down(self):
+        """Move setpoint -Z by 0.1m (floor clamped)."""
+        self._pos_sp[2] = max(LAND_HEIGHT + 0.1, self._pos_sp[2] - 0.1)
+        self._hovering = False
+        self._run()
