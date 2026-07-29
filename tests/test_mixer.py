@@ -24,3 +24,22 @@ def test_as_array_order_matches_actuator_order():
     cmd = mixer.mix(total_thrust=8.0)
     arr = cmd.as_array()
     assert list(arr) == [2.0, 2.0, 2.0, 2.0]
+
+
+def test_pure_roll_command_matches_coefficient_table():
+    mixer = QuadXMixer()
+    cmd = mixer.mix(total_thrust=4.0, roll_cmd=0.5)
+    assert (cmd.fr, cmd.bl, cmd.fl, cmd.br) == (0.5, 1.5, 1.5, 0.5)
+
+
+def test_pure_pitch_command_matches_coefficient_table():
+    mixer = QuadXMixer()
+    cmd = mixer.mix(total_thrust=4.0, pitch_cmd=0.5)
+    assert (cmd.fr, cmd.bl, cmd.fl, cmd.br) == (0.5, 1.5, 0.5, 1.5)
+
+
+def test_combined_commands_still_clip_to_ctrl_range():
+    mixer = QuadXMixer(ctrl_min=0.0, ctrl_max=10.0)
+    cmd = mixer.mix(total_thrust=4.0, roll_cmd=20.0, pitch_cmd=20.0)
+    assert cmd.bl == 10.0  # +1 roll, +1 pitch: would be 1 + 20 + 20, clipped
+    assert cmd.fr == 0.0  # -1 roll, -1 pitch: would be 1 - 20 - 20, clipped

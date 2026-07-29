@@ -1,7 +1,21 @@
+import math
+
 import numpy as np
 
 from common.state import DroneState
 from pid.hover_controller import HoverController, HoverControllerConfig
+from pid.mixer import RotorCommand
+
+
+class _RecordingMixer:
+    """Test double that records the (total_thrust, roll_cmd, pitch_cmd) it was called with."""
+
+    def __init__(self):
+        self.calls = []
+
+    def mix(self, total_thrust, roll_cmd=0.0, pitch_cmd=0.0):
+        self.calls.append((total_thrust, roll_cmd, pitch_cmd))
+        return RotorCommand(fr=0.0, bl=0.0, fl=0.0, br=0.0)
 
 
 def make_config(**overrides):
@@ -50,3 +64,69 @@ def test_reset_clears_integral_term():
 
     expected_per_rotor = (config.drone_mass * config.gravity) / 4.0
     assert np.isclose(cmd.fr, expected_per_rotor)
+
+
+def test_off_target_in_x_produces_thrust_asymmetry_toward_target():
+    config = make_config(target=np.array([2.0, 0.0, 1.0]))
+    controller = HoverController(config)
+    # drone below and behind target in x, otherwise level and at rest
+    state = DroneState(position=np.array([0.0, 0.0, 1.0]), velocity=np.zeros(3))
+
+    cmd = controller.compute(state, dt=0.002)
+
+    # front rotors (fl, fr have pitch coeff -1/-1... front pair is fr,fl) should
+    # differ from back rotors (bl, br) once pitching to move toward +x.
+    assert not np.isclose(cmd.fr, cmd.bl)
+
+
+def test_tilt_clamps_at_max_tilt_rad():
+    # If the outer loop's clamp is working, making the target error 1000x
+    # larger shouldn't change the resulting pitch command at all -- both
+    # cases should have already saturated at the same max_tilt_rad.
+    state = DroneState(position=np.array([0.0, 0.0, 1.0]), velocity=np.zeros(3))
+
+    mixer_near = _RecordingMixer()
+    config_near = make_config(target=np.array([1000.0, 0.0, 1.0]), max_tilt_rad=0.1)
+    HoverController(config_near, mixer=mixer_near).compute(state, dt=0.002)
+
+    mixer_far = _RecordingMixer()
+    config_far = make_config(target=np.array([1_000_000.0, 0.0, 1.0]), max_tilt_rad=0.1)
+    HoverController(config_far, mixer=mixer_far).compute(state, dt=0.002)
+
+    _, _, pitch_cmd_near = mixer_near.calls[-1]
+    _, _, pitch_cmd_far = mixer_far.calls[-1]
+    assert math.isclose(pitch_cmd_near, pitch_cmd_far)
+
+
+def test_set_target_retargets_without_mutating_frozen_config():
+    config = make_config(target=np.array([0.0, 0.0, 1.0]))
+    controller = HoverController(config)
+
+    controller.set_target(np.array([5.0, -5.0, 3.0]))
+
+    assert list(controller.target) == [5.0, -5.0, 3.0]
+    assert list(config.target) == [0.0, 0.0, 1.0]  # frozen config untouched
+
+
+def test_at_target_respects_tolerance():
+    controller = HoverController(make_config(target=np.array([0.0, 0.0, 1.0])))
+    state = DroneState(position=np.array([0.0, 0.0, 1.2]), velocity=np.zeros(3))
+
+    assert controller.at_target(state, tolerance=0.25)
+    assert not controller.at_target(state, tolerance=0.1)
+
+
+def test_reset_clears_all_five_pids_not_just_z():
+    config = make_config(target=np.array([2.0, 0.0, 1.0]))
+    controller = HoverController(config)
+    off_target_state = DroneState(position=np.array([0.0, 0.0, 0.0]), velocity=np.zeros(3))
+    for _ in range(50):
+        controller.compute(off_target_state, dt=0.01)
+
+    controller.reset()
+    at_target_state = DroneState(position=config.target.copy(), velocity=np.zeros(3))
+    cmd = controller.compute(at_target_state, dt=0.01)
+
+    expected_per_rotor = (config.drone_mass * config.gravity) / 4.0
+    assert np.isclose(cmd.fr, expected_per_rotor)
+    assert cmd.fr == cmd.bl == cmd.fl == cmd.br
