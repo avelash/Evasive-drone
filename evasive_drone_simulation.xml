@@ -28,18 +28,62 @@
             <site name="rotor_br" pos="-0.3 -0.3 0.05" size="0.03" rgba="0 1 0 1"/>  <!-- CCW -->
         </body>
 
-        <body name="threat_ball" pos="5 0 3">
-            <freejoint name="projectile_root"/>
-            <geom name="projectile_geom" type="sphere" size="0.15" mass="2.0" rgba="1 0 0 1"/>
+        <!-- Threat pool. Bodies are created once at load time and reused: the
+             launcher teleports an idle sphere to a spawn point and gives it a
+             velocity, then parks it back out here when it is spent. Parking
+             them outside the arena walls (|x|,|y| > 15) keeps them from ever
+             touching the drone while idle. -->
+        <body name="threat_0" pos="30 30 0.15">
+            <freejoint name="threat_0_root"/>
+            <geom name="threat_0_geom" type="sphere" size="0.15" mass="2.0" rgba="1 0 0 1"/>
+        </body>
+        <body name="threat_1" pos="32 30 0.15">
+            <freejoint name="threat_1_root"/>
+            <geom name="threat_1_geom" type="sphere" size="0.15" mass="2.0" rgba="1 0 0 1"/>
+        </body>
+        <body name="threat_2" pos="34 30 0.15">
+            <freejoint name="threat_2_root"/>
+            <geom name="threat_2_geom" type="sphere" size="0.15" mass="2.0" rgba="1 0 0 1"/>
+        </body>
+        <body name="threat_3" pos="36 30 0.15">
+            <freejoint name="threat_3_root"/>
+            <geom name="threat_3_geom" type="sphere" size="0.15" mass="2.0" rgba="1 0 0 1"/>
+        </body>
+        <body name="threat_4" pos="38 30 0.15">
+            <freejoint name="threat_4_root"/>
+            <geom name="threat_4_geom" type="sphere" size="0.15" mass="2.0" rgba="1 0 0 1"/>
+        </body>
+        <body name="threat_5" pos="40 30 0.15">
+            <freejoint name="threat_5_root"/>
+            <geom name="threat_5_geom" type="sphere" size="0.15" mass="2.0" rgba="1 0 0 1"/>
+        </body>
+        <body name="threat_6" pos="42 30 0.15">
+            <freejoint name="threat_6_root"/>
+            <geom name="threat_6_geom" type="sphere" size="0.15" mass="2.0" rgba="1 0 0 1"/>
+        </body>
+        <body name="threat_7" pos="44 30 0.15">
+            <freejoint name="threat_7_root"/>
+            <geom name="threat_7_geom" type="sphere" size="0.15" mass="2.0" rgba="1 0 0 1"/>
+        </body>
+        <body name="threat_8" pos="46 30 0.15">
+            <freejoint name="threat_8_root"/>
+            <geom name="threat_8_geom" type="sphere" size="0.15" mass="2.0" rgba="1 0 0 1"/>
+        </body>
+        <body name="threat_9" pos="48 30 0.15">
+            <freejoint name="threat_9_root"/>
+            <geom name="threat_9_geom" type="sphere" size="0.15" mass="2.0" rgba="1 0 0 1"/>
         </body>
     </worldbody>
 
     <actuator>
-        <!-- Linear thrust only for now. Reaction-torque (yaw) modeling via gear="0 0 1 0 0 <sign*k>"
-             is deferred until the hover controller needs yaw control. -->
-        <motor name="thruster_fr" site="rotor_fr" gear="0 0 1 0 0 0" ctrlrange="0 10"/>
-        <motor name="thruster_bl" site="rotor_bl" gear="0 0 1 0 0 0" ctrlrange="0 10"/>
-        <motor name="thruster_fl" site="rotor_fl" gear="0 0 1 0 0 0" ctrlrange="0 10"/>
-        <motor name="thruster_br" site="rotor_br" gear="0 0 1 0 0 0" ctrlrange="0 10"/>
+        <!-- gear = "Fx Fy Fz Tx Ty Tz": each motor pushes along body +z AND applies a
+             reaction torque about z, the real effect of a spinning propeller dragging
+             against the air. The CW pair (fr/bl) twists the frame one way, the CCW pair
+             (fl/br) the other, so in even hover they cancel. Deliberately unbalancing
+             them is what steers yaw. 0.05 is the torque-per-unit-thrust ratio. -->
+        <motor name="thruster_fr" site="rotor_fr" gear="0 0 1 0 0 0.05" ctrlrange="0 10"/>
+        <motor name="thruster_bl" site="rotor_bl" gear="0 0 1 0 0 0.05" ctrlrange="0 10"/>
+        <motor name="thruster_fl" site="rotor_fl" gear="0 0 1 0 0 -0.05" ctrlrange="0 10"/>
+        <motor name="thruster_br" site="rotor_br" gear="0 0 1 0 0 -0.05" ctrlrange="0 10"/>
     </actuator>
 </mujoco>

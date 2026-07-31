@@ -13,6 +13,16 @@ def _clamp(value: float, limit: float) -> float:
     return max(-limit, min(limit, value))
 
 
+def _wrap_angle(angle: float) -> float:
+    """Fold an angle into [-pi, pi].
+
+    Yaw is circular: going from +179 to -179 degrees is a 2 degree turn, not
+    a 358 degree one. Without this the controller would spin the long way
+    round whenever the heading crossed the +/-180 boundary.
+    """
+    return (angle + np.pi) % (2.0 * np.pi) - np.pi
+
+
 @dataclass(frozen=True)
 class HoverControllerConfig:
     target: np.ndarray
@@ -21,7 +31,9 @@ class HoverControllerConfig:
     z_gains: PIDGains = field(default_factory=lambda: PIDGains(kp=8.0, kd=4.0))
     xy_gains: PIDGains = field(default_factory=lambda: PIDGains(kp=2.0, kd=1.5))
     attitude_gains: PIDGains = field(default_factory=lambda: PIDGains(kp=6.0, kd=1.0))
+    yaw_gains: PIDGains = field(default_factory=lambda: PIDGains(kp=4.0, kd=2.0))
     max_tilt_rad: float = 0.26  # ~15 degrees
+    target_yaw: float = 0.0  # hold a fixed heading; nothing steers it yet
 
 
 class HoverController:
@@ -41,6 +53,7 @@ class HoverController:
         self._y_pid = PIDController(config.xy_gains)
         self._roll_pid = PIDController(config.attitude_gains)
         self._pitch_pid = PIDController(config.attitude_gains)
+        self._yaw_pid = PIDController(config.yaw_gains)
         self._hover_thrust_total = config.drone_mass * config.gravity
 
     def set_target(self, target: np.ndarray) -> None:
@@ -55,6 +68,7 @@ class HoverController:
         self._y_pid.reset()
         self._roll_pid.reset()
         self._pitch_pid.reset()
+        self._yaw_pid.reset()
 
     def compute(self, state: DroneState, dt: float) -> RotorCommand:
         z_error = self.target[2] - state.position[2]
@@ -82,4 +96,12 @@ class HoverController:
         pitch_error_rate = -state.pitch_rate
         pitch_cmd = self._pitch_pid.update(pitch_error, pitch_error_rate, dt)
 
-        return self.mixer.mix(thrust_total, roll_cmd, pitch_cmd)
+        # Yaw holds a fixed heading. Without this an impact spins the drone
+        # indefinitely (nothing damps it), and because roll/pitch are measured
+        # against world axes while the mixer torques the body frame, a spinning
+        # drone steers in the wrong direction and never recovers.
+        yaw_error = _wrap_angle(self.config.target_yaw - state.yaw)
+        yaw_error_rate = -state.yaw_rate
+        yaw_cmd = self._yaw_pid.update(yaw_error, yaw_error_rate, dt)
+
+        return self.mixer.mix(thrust_total, roll_cmd, pitch_cmd, yaw_cmd)

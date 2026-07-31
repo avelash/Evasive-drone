@@ -13,8 +13,8 @@ class _RecordingMixer:
     def __init__(self):
         self.calls = []
 
-    def mix(self, total_thrust, roll_cmd=0.0, pitch_cmd=0.0):
-        self.calls.append((total_thrust, roll_cmd, pitch_cmd))
+    def mix(self, total_thrust, roll_cmd=0.0, pitch_cmd=0.0, yaw_cmd=0.0):
+        self.calls.append((total_thrust, roll_cmd, pitch_cmd, yaw_cmd))
         return RotorCommand(fr=0.0, bl=0.0, fl=0.0, br=0.0)
 
 
@@ -93,9 +93,40 @@ def test_tilt_clamps_at_max_tilt_rad():
     config_far = make_config(target=np.array([1_000_000.0, 0.0, 1.0]), max_tilt_rad=0.1)
     HoverController(config_far, mixer=mixer_far).compute(state, dt=0.002)
 
-    _, _, pitch_cmd_near = mixer_near.calls[-1]
-    _, _, pitch_cmd_far = mixer_far.calls[-1]
+    _, _, pitch_cmd_near, _ = mixer_near.calls[-1]
+    _, _, pitch_cmd_far, _ = mixer_far.calls[-1]
     assert math.isclose(pitch_cmd_near, pitch_cmd_far)
+
+
+def test_spinning_drone_gets_opposing_yaw_command():
+    mixer = _RecordingMixer()
+    controller = HoverController(make_config(), mixer=mixer)
+    spinning = DroneState(
+        position=np.array([0.0, 0.0, 1.0]), velocity=np.zeros(3), yaw_rate=5.0
+    )
+
+    controller.compute(spinning, dt=0.002)
+
+    _, _, _, yaw_cmd = mixer.calls[-1]
+    assert yaw_cmd < 0.0  # opposes the spin
+
+
+def test_yaw_error_takes_the_short_way_around():
+    mixer = _RecordingMixer()
+    # target yaw 170 deg, drone sitting at -170 deg: a 20 deg turn, not 340
+    config = make_config(target_yaw=math.radians(170))
+    controller = HoverController(config, mixer=mixer)
+    state = DroneState(
+        position=config.target.copy(),
+        velocity=np.zeros(3),
+        yaw=math.radians(-170),
+    )
+
+    controller.compute(state, dt=0.002)
+
+    _, _, _, yaw_cmd = mixer.calls[-1]
+    # shortest path from -170 to +170 is -20 deg, so the command must be negative
+    assert yaw_cmd < 0.0
 
 
 def test_set_target_retargets_without_mutating_frozen_config():
