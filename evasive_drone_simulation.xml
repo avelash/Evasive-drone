@@ -2,9 +2,35 @@
     <compiler autolimits="true"/>
     <option gravity="0 0 -9.81" timestep="0.002"/>
 
+    <!-- Frames the default camera on the action instead of the whole 30m arena. -->
+    <statistic center="0 0 3" extent="9"/>
+
+    <visual>
+        <global azimuth="140" elevation="-15"/>
+        <quality shadowsize="4096"/>
+        <map znear="0.05"/>
+    </visual>
+
+    <asset>
+        <!-- Checker floor: the repeating pattern is what makes lateral motion
+             and height readable by eye -- a flat colour gives no depth cues. -->
+        <texture name="grid" type="2d" builtin="checker" width="512" height="512"
+                 rgb1="0.22 0.26 0.32" rgb2="0.28 0.33 0.40"/>
+        <material name="grid" texture="grid" texrepeat="16 16" reflectance="0.1"/>
+    </asset>
+
     <worldbody>
-        <geom name="floor" size="20 20 0.1" type="plane" rgba="0.8 0.8 0.8 1"/>
-        <light directional="true" diffuse=".8 .8 .8" pos="0 0 10" dir="0 0 -1"/>
+        <geom name="floor" size="20 20 0.1" type="plane" material="grid"/>
+        <light directional="true" diffuse=".7 .7 .7" specular="0.2 0.2 0.2"
+               pos="0 0 12" dir="0 0 -1" castshadow="true"/>
+        <light directional="true" diffuse=".3 .3 .3" pos="8 -8 10" dir="-0.6 0.6 -1"
+               castshadow="false"/>
+
+        <!-- Green marker for the home coordinate. Keep in sync with HOME in
+             run_sim.py; it is decoration only (sites do not collide). -->
+        <site name="home_marker" pos="0 0 3" size="0.12" rgba="0.2 0.9 0.3 0.35"/>
+        <site name="home_ground" pos="0 0 0.02" size="0.5 0.5 0.01" type="ellipsoid"
+              rgba="0.2 0.9 0.3 0.20"/>
 
         <!-- Invisible containment boundaries: 4 walls + a ceiling -->
         <!-- Arena spans roughly -15..15 in x/y, 0..15 in z -->

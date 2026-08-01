@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -11,6 +12,11 @@ from pid.mixer import QuadXMixer, RotorCommand
 
 def _clamp(value: float, limit: float) -> float:
     return max(-limit, min(limit, value))
+
+
+def _accel_to_tilt(accel: float, gravity: float) -> float:
+    """Tilt angle that produces `accel` sideways while still holding altitude."""
+    return math.atan(accel / gravity)
 
 
 def _wrap_angle(angle: float) -> float:
@@ -30,14 +36,13 @@ class HoverControllerConfig:
     gravity: float = 9.81
     z_gains: PIDGains = field(default_factory=lambda: PIDGains(kp=8.0, kd=4.0))
     xy_gains: PIDGains = field(default_factory=lambda: PIDGains(kp=8.0, kd=3.5))
-    attitude_gains: PIDGains = field(default_factory=lambda: PIDGains(kp=10.0, kd=1.0))
+    attitude_gains: PIDGains = field(default_factory=lambda: PIDGains(kp=20.0, kd=1.0))
     yaw_gains: PIDGains = field(default_factory=lambda: PIDGains(kp=4.0, kd=2.0))
-    # ~35 degrees. Beyond the textbook "small angle" range, so the a = g*theta
-    # approximation below under-states the true a = g*tan(theta) by ~15% here.
-    # That error is in the safe direction (the drone accelerates harder than
-    # commanded) and DroneAgility is fitted to measured behaviour, not to the
-    # approximation, so the planner still predicts reach correctly.
-    max_tilt_rad: float = 0.61
+    # ~55 degrees. Far outside "small angle" territory, which is why the
+    # accel->tilt conversion below uses exact arctan rather than the usual
+    # linear approximation. Nowhere near a motor limit: even this tilt needs
+    # only ~1.7 of the 10 available thrust per rotor to hold altitude.
+    max_tilt_rad: float = 0.96
     target_yaw: float = 0.0  # hold a fixed heading; nothing steers it yet
 
 
@@ -81,16 +86,24 @@ class HoverController:
         z_correction = self._z_pid.update(z_error, z_error_rate, dt)
         thrust_total = self._hover_thrust_total + self.config.drone_mass * z_correction
 
-        # Outer loop: position error -> desired tilt angle (accel ~= g * angle for small angles).
+        # Outer loop: position error -> desired tilt angle.
+        #
+        # A tilted rotor splits its thrust into g upward and g*tan(theta)
+        # sideways, so the exact inverse is theta = arctan(a / g). The usual
+        # textbook shortcut theta = a / g only holds for small angles: at this
+        # controller's 55 degree limit it under-commands by a third, which
+        # would quietly throw away most of the tilt authority the drone has.
         x_error = self.target[0] - state.position[0]
         x_error_rate = -state.velocity[0]
         desired_accel_x = self._x_pid.update(x_error, x_error_rate, dt)
-        desired_pitch = _clamp(desired_accel_x / self.config.gravity, self.config.max_tilt_rad)
+        desired_pitch = _clamp(_accel_to_tilt(desired_accel_x, self.config.gravity),
+                               self.config.max_tilt_rad)
 
         y_error = self.target[1] - state.position[1]
         y_error_rate = -state.velocity[1]
         desired_accel_y = self._y_pid.update(y_error, y_error_rate, dt)
-        desired_roll = _clamp(-desired_accel_y / self.config.gravity, self.config.max_tilt_rad)
+        desired_roll = _clamp(-_accel_to_tilt(desired_accel_y, self.config.gravity),
+                              self.config.max_tilt_rad)
 
         # Inner loop: tilt error -> roll/pitch torque command.
         roll_error = desired_roll - state.roll

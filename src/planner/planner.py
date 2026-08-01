@@ -19,6 +19,10 @@ from planner.geometry import closest_approach_between, escape_direction
 from threats.tracker import PredictedPath
 
 
+# How much a held plan's clearance may decay before it is reconsidered.
+PLAN_DECAY_TOLERANCE = 0.85
+
+
 def _ring(count: int = 8) -> list[np.ndarray]:
     """Evenly spaced horizontal directions, plus straight up and down.
 
@@ -68,7 +72,11 @@ class EscapePlan:
 class PlannerConfig:
     safety_radius: float = 0.9  # clearance we try to achieve, metres
     danger_radius: float = 0.9  # closer than this and we must act
-    escape_distances: tuple[float, ...] = (0.6, 1.0, 1.5)
+    # Short hops are cheap but slow (the position loop eases off near its
+    # target), so the long options exist for threats that arrive too fast for
+    # a gentle sidestep. Cost still prefers the shortest one that works, so
+    # the big dodges are only chosen when nothing smaller clears in time.
+    escape_distances: tuple[float, ...] = (0.6, 1.0, 1.5, 2.5, 4.0)
 
 
 class EvasionPlanner:
@@ -124,7 +132,14 @@ class EvasionPlanner:
         if self._plan is not None:
             if self._plan.threat_ids == frozenset(paths):
                 held = self._score(self._plan.target, state, paths, times, home)
-                if held.safety >= self.config.safety_radius:
+                # Keep it while it is still doing its job. Testing against the
+                # safety radius alone would abandon every best-effort plan the
+                # instant it was made -- those are chosen precisely because
+                # nothing reaches full clearance -- and re-deciding each step
+                # both wastes the dead time and blows the timing budget.
+                good_enough = held.safety >= self.config.safety_radius
+                not_degraded = held.safety >= self._plan.safety * PLAN_DECAY_TOLERANCE
+                if good_enough or not_degraded:
                     return self._plan
         self._plan = None
 

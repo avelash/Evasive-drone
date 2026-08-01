@@ -82,6 +82,27 @@ def test_plan_is_held_while_the_threat_set_is_unchanged():
     assert second is first
 
 
+def test_best_effort_plan_is_also_held():
+    """A plan that could not reach full clearance must still stick.
+
+    Best-effort plans are chosen precisely because nothing scores safe, so
+    testing them against the safety radius would discard them immediately and
+    re-plan every step -- burning the drone's dead time and the per-step
+    timing budget at the worst possible moment.
+    """
+    planner = EvasionPlanner()
+    state = hovering_at_home()
+    # close and very fast: no candidate reaches the full safety radius
+    paths = {0: straight_path(start=[6.0, 0.0, 3.0], velocity=[-16.0, 0.0, 0.0])}
+
+    first = planner.plan(state, paths, HOME)
+    second = planner.plan(state, paths, HOME)
+
+    assert first is not None
+    assert first.safety < PlannerConfig().safety_radius  # genuinely best-effort
+    assert second is first  # ...and still held
+
+
 def test_plan_is_dropped_once_threats_are_gone():
     planner = EvasionPlanner()
     state = hovering_at_home()

@@ -9,7 +9,9 @@ hover controller executes. Set EVASION_ENABLED = False for a baseline run
 with detection only, to measure what the planner is actually buying.
 """
 
+import math
 import time
+from dataclasses import dataclass, field
 
 import mujoco
 import mujoco.viewer
@@ -24,11 +26,7 @@ from threats.tracker import ObjectTracker
 # --- Scenario ---
 EVASION_ENABLED = True
 HOME = np.array([0.0, 0.0, 3.0])
-THREAT_COUNT = 10
-DECOY_SHOTS = {2, 5, 8}  # 3 non-colliding, so 7 aimed to hit
-SPAWN_RADIUS = 12.0
 THREAT_SPEED = 16.0  # Phase 1 is the gentle one; later phases raise this
-MISS_OFFSET = np.array([0.0, 3.0, 1.0])
 
 # --- "Settled at home" test, used to gate the next launch ---
 HOME_TOLERANCE = 0.20  # metres
@@ -37,7 +35,47 @@ SPIN_TOLERANCE = 0.20  # rad/s
 SETTLE_DWELL = 1.0  # must stay settled this long before the next shot
 HIT_DISTANCE = 0.45  # closer than this counts as a collision
 
-rng = np.random.default_rng(seed=1)
+
+@dataclass(frozen=True)
+class Shot:
+    """One scripted threat: where it comes from and what it is aimed at.
+
+    Written out explicitly rather than randomised so every run exercises the
+    same mix and results are comparable between runs.
+    """
+
+    label: str
+    bearing_deg: float  # compass direction the shot comes FROM
+    distance: float  # how far out it spawns
+    height: float  # spawn height above the floor
+    aim_offset: np.ndarray = field(default_factory=lambda: np.zeros(3))
+
+
+# 4 dead-on, 3 grazing nicks, 3 clean decoys -- the design review's
+# "7 colliding, 3 non-colliding" split, with the collisions varied between
+# centre-mass hits and near misses so evasion is not one repeated problem.
+NICK = np.array([0.0, 0.35, 0.0])  # just inside HIT_DISTANCE: a graze
+MISS = np.array([0.0, 3.0, 1.0])  # comfortably wide: should be ignored
+
+# Spawn distance is capped by the containment walls at +/-15m: a shot placed
+# outside them starts beyond the arena and is retired before it ever flies.
+MAX_SPAWN_DISTANCE = 14.0
+
+SHOTS = [
+    Shot("close, dead-on", bearing_deg=0, distance=6.0, height=3.0),
+    Shot("far, dead-on", bearing_deg=140, distance=14.0, height=3.5),
+    Shot("decoy, wide", bearing_deg=250, distance=12.0, height=3.0, aim_offset=MISS),
+    Shot("OVERHEAD drop", bearing_deg=0, distance=0.0, height=11.0),
+    Shot("close, nick", bearing_deg=310, distance=6.0, height=2.5, aim_offset=NICK),
+    Shot("decoy, wide", bearing_deg=45, distance=13.0, height=4.0, aim_offset=MISS),
+    Shot("far, nick", bearing_deg=200, distance=14.0, height=3.0, aim_offset=NICK),
+    Shot("low, dead-on", bearing_deg=90, distance=10.0, height=1.5),
+    Shot("decoy, wide", bearing_deg=160, distance=9.0, height=3.0, aim_offset=MISS),
+    Shot("high, nick", bearing_deg=20, distance=13.0, height=6.0, aim_offset=NICK),
+]
+THREAT_COUNT = len(SHOTS)
+
+assert all(s.distance <= MAX_SPAWN_DISTANCE for s in SHOTS), "spawn outside the arena walls"
 
 m = mujoco.MjModel.from_xml_path("evasive_drone_simulation.xml")
 d = mujoco.MjData(m)
@@ -60,19 +98,27 @@ def is_settled(state: DroneState) -> bool:
     )
 
 
-def spawn_point() -> np.ndarray:
-    """A random point on a circle around home, at roughly drone height."""
-    angle = rng.uniform(0.0, 2.0 * np.pi)
+def spawn_point(shot: Shot) -> np.ndarray:
+    """Where this shot starts, from its bearing/distance/height."""
+    angle = math.radians(shot.bearing_deg)
     return np.array(
         [
-            SPAWN_RADIUS * np.cos(angle),
-            SPAWN_RADIUS * np.sin(angle),
-            HOME[2] + rng.uniform(-1.0, 2.0),
+            shot.distance * math.cos(angle),
+            shot.distance * math.sin(angle),
+            shot.height,
         ]
     )
 
 
 with mujoco.viewer.launch_passive(m, d) as viewer:
+    # Frame the camera on home, looking slightly down from a front-left
+    # three-quarter angle -- close enough to read the dodge, wide enough to
+    # see threats arrive.
+    viewer.cam.lookat[:] = HOME
+    viewer.cam.distance = 16.0
+    viewer.cam.azimuth = 140.0
+    viewer.cam.elevation = -15.0
+
     step = 0
     shots_fired = 0
     settled_since = None
@@ -139,17 +185,17 @@ with mujoco.viewer.launch_passive(m, d) as viewer:
             and sim_time - settled_since >= SETTLE_DWELL
         )
         if ready and shots_fired < THREAT_COUNT:
-            is_decoy = shots_fired in DECOY_SHOTS
+            shot = SHOTS[shots_fired]
             index = launcher.launch(
                 d,
-                start=spawn_point(),
+                start=spawn_point(shot),
                 target=HOME,
                 speed=THREAT_SPEED,
-                miss_offset=MISS_OFFSET if is_decoy else None,
+                miss_offset=shot.aim_offset if shot.aim_offset.any() else None,
             )
             if index is not None:
-                kind = "DECOY (aimed to miss)" if is_decoy else "AIMED AT DRONE"
-                print(f"[{sim_time:6.2f}s] launching shot {shots_fired + 1}/{THREAT_COUNT} -- {kind}")
+                print(f"[{sim_time:6.2f}s] shot {shots_fired + 1}/{THREAT_COUNT}: "
+                      f"{shot.label} ({shot.distance:.0f}m out, {shot.height:.1f}m up)")
                 shots_fired += 1
                 in_flight = index
                 closest_approach = np.inf
@@ -164,7 +210,7 @@ with mujoco.viewer.launch_passive(m, d) as viewer:
             print(f"  time off home   : {time_away:.2f} s of {sim_time:.2f}s "
                   f"({100.0 * (1.0 - time_away / sim_time):.1f}% stabilised)")
             for n, dist, verdict in results:
-                print(f"    shot {n:2d}: closest {dist:5.2f}m  {verdict}")
+                print(f"    shot {n:2d}: {SHOTS[n - 1].label:16s} closest {dist:5.2f}m  {verdict}")
             reported = True
 
         step += 1
