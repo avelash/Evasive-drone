@@ -19,8 +19,17 @@ def hovering_at_home() -> DroneState:
 
 
 def incoming_path() -> PredictedPath:
-    """Aimed straight at home, arriving in ~1.5s."""
-    return straight_path(start=[6.0, 0.0, 3.0], velocity=[-4.0, 0.0, 0.0])
+    """Aimed straight at home and close enough to demand action now.
+
+    Inside the planner's commit deadline, so deferral does not apply -- these
+    are the tests about *how* it dodges, not *when*.
+    """
+    return straight_path(start=[3.0, 0.0, 3.0], velocity=[-4.0, 0.0, 0.0])
+
+
+def distant_path() -> PredictedPath:
+    """Aimed at home but still far enough off to wait out."""
+    return straight_path(start=[10.0, 0.0, 3.0], velocity=[-4.0, 0.0, 0.0])
 
 
 def test_no_threats_means_no_plan():
@@ -61,9 +70,12 @@ def test_planner_prefers_the_cheapest_safe_option():
     test: dodging further than necessary is a scoring failure, not a
     stylistic one.
     """
-    planner = EvasionPlanner(PlannerConfig(escape_distances=(1.0, 4.0, 8.0)))
+    # commit_margin=0 so this exercises selection only, not when to commit
+    planner = EvasionPlanner(
+        PlannerConfig(escape_distances=(1.0, 4.0, 8.0), commit_margin=0.0)
+    )
 
-    plan = planner.plan(hovering_at_home(), {0: incoming_path()}, HOME)
+    plan = planner.plan(hovering_at_home(), {0: distant_path()}, HOME)
 
     assert plan is not None
     assert np.linalg.norm(plan.target - HOME) < 4.0
@@ -122,9 +134,45 @@ def test_reset_clears_the_held_plan():
     assert planner.current_plan is None
 
 
+def test_distant_threat_is_not_worth_leaving_home_for_yet():
+    """Staying put is the cheapest option while there is still time to dodge.
+
+    Committing early would park the drone off-station waiting for a threat
+    that has not arrived, losing Home Stabilization for no survival gain.
+    """
+    planner = EvasionPlanner()
+
+    assert planner.plan(hovering_at_home(), {0: distant_path()}, HOME) is None
+
+
+def test_the_same_threat_is_acted_on_once_it_closes_in():
+    """Deferring is not ignoring: the plan appears when the deadline arrives."""
+    planner = EvasionPlanner()
+
+    assert planner.plan(hovering_at_home(), {0: distant_path()}, HOME) is None
+    assert planner.plan(hovering_at_home(), {0: incoming_path()}, HOME) is not None
+
+
+def test_commit_margin_zero_disables_deferral():
+    planner = EvasionPlanner(PlannerConfig(commit_margin=0.0))
+
+    assert planner.plan(hovering_at_home(), {0: distant_path()}, HOME) is not None
+
+
+def test_a_committed_dodge_is_not_deferred_midway():
+    """Once moving, the drone sees the dodge through rather than going back."""
+    planner = EvasionPlanner()
+    planner.plan(hovering_at_home(), {0: incoming_path()}, HOME)
+
+    # still mid-dodge, away from home, with the threat now further off
+    moving = DroneState(position=HOME + np.array([0.0, 0.5, 0.0]), velocity=np.zeros(3))
+    assert planner.plan(moving, {0: incoming_path()}, HOME) is not None
+
+
 def test_two_threats_are_scored_together():
     """An escape that dodges one threat into another must not be chosen."""
-    planner = EvasionPlanner()
+    # commit_margin=0 so this exercises scoring only, not when to commit
+    planner = EvasionPlanner(PlannerConfig(commit_margin=0.0))
     state = hovering_at_home()
     # one from +x, one from +y, so the safe direction is neither
     paths = {

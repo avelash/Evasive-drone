@@ -80,6 +80,44 @@ believing it was fast enough, when it delivered barely a third of that.
 
 ---
 
+## Round 3 — dodging as late as safely possible
+
+**Problem.** The planner is greedy per step: it asks only "where should I be
+heading right now", so the instant a threat made home unsafe *anywhere in the
+3 s horizon*, it left. Measured against a 6 m/s threat, it committed **1.97 s
+before impact for a dodge needing 0.50 s** — about 1.5 s per shot parked
+off-station for no reason. The waste grows as threats get slower, so it hurt
+most in Phase 1, the gentle case.
+
+**Change.** Home is now also accepted while there is still time to dodge
+later: `time_to_closest_approach > commit_margin x dodge_time`. Guarded so it
+only applies before committing (a dodge in progress is seen through, never
+reversed) and only while the drone is actually home. `commit_margin = 0`
+disables it entirely.
+
+**Choosing the margin.** Swept over the full scenario. Waiting longer trades
+Home Stabilization against Kinematic Efficiency — a late dodge must aim
+further to move fast enough, so it overshoots more on the way back:
+
+| margin | hits | arc | stabilised |
+|---|---|---|---|
+| 0.0 (always dodge) | 0/10 | 15.55 m | 58.9% |
+| 1.5 | 0/10 | 23.54 m | 69.5% |
+| **2.5** | **0/10** | **15.46 m** | **69.9%** |
+| 3.5 | 0/10 | 15.62 m | 63.7% |
+| 5.0 | 0/10 | 15.55 m | 58.9% |
+
+2.5 beats always-dodging on *every* metric rather than trading. At 5.0 the
+deadline is never reached and behaviour returns exactly to the old baseline,
+which is the check that the mechanism degrades cleanly.
+
+**Outcome.** At 6 m/s: stabilisation **58.9% → 69.9%**, distance flown
+slightly *down*, survival unchanged. At 16 and 20 m/s the numbers are
+identical to before — fast threats leave no slack to defer, so the rule
+correctly does nothing.
+
+---
+
 ## Two bugs found while tuning
 
 - **Best-effort plans never locked.** The hold test required full clearance,
@@ -99,14 +137,17 @@ Phase 1 scenario, 10 shots (4 dead-on, 3 grazing, 3 decoys):
 | | hits | distance flown | stabilised |
 |---|---|---|---|
 | no evasion, 6 m/s | 7/10 | 54.6 m | 59.5% |
-| planner, 6 m/s | **0/10** | **17.9 m** | 56.0% |
-| planner, 16 m/s | **0/10** | 19.2 m | 61.6% |
-| planner, 20 m/s | **0/10** | **18.6 m** | **63.6%** |
-| planner, 25 m/s | 3/10 | 24.7 m | 60.7% |
+| final, 6 m/s | **0/10** | **15.5 m** | **69.9%** |
+| final, 16 m/s | **0/10** | 19.2 m | 61.6% |
+| final, 20 m/s | **0/10** | 18.6 m | 63.6% |
+| final, 25 m/s | 3/10 | 24.7 m | 60.7% |
 
 The tuning improved all three KPIs together rather than trading between them.
 Most of the baseline's 54.6 m is *involuntary* travel from being knocked
-around; the planner's ~19 m is deliberate, minimal dodging.
+around; the final ~16 m is deliberate, minimal dodging.
+
+Overall: survivable threat speed roughly **doubled** (~10 → 20 m/s) while
+distance flown fell by **72%** and stabilisation rose **10 points**.
 
 ---
 

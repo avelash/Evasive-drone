@@ -77,6 +77,18 @@ class PlannerConfig:
     # a gentle sidestep. Cost still prefers the shortest one that works, so
     # the big dodges are only chosen when nothing smaller clears in time.
     escape_distances: tuple[float, ...] = (0.6, 1.0, 1.5, 2.5, 4.0)
+    # How much slack to keep before committing to a dodge, as a multiple of
+    # the time the dodge itself needs. A threat that will not arrive for far
+    # longer than it takes to step aside is not worth leaving home for yet:
+    # the drone would only sit off-station waiting for it, losing Home
+    # Stabilization for nothing. Higher is more cautious (1.0 commits with no
+    # slack at all, 0 disables deferral and always dodges immediately).
+    #
+    # 2.5 measured best across the Phase 1 scenario: +11 points of Home
+    # Stabilization with no cost to survival or distance flown. Waiting even
+    # longer starts to hurt Kinematic Efficiency, because a late dodge has to
+    # aim further to move fast enough, and overshoots more on the way back.
+    commit_margin: float = 2.5
 
 
 class EvasionPlanner:
@@ -124,6 +136,13 @@ class EvasionPlanner:
             self._plan = None
             return None
 
+        # Home is unsafe eventually -- but "eventually" may be a long way off.
+        # Leaving now would only park the drone off-station waiting, so stay
+        # until the dodge can no longer be deferred. Only applies before a
+        # plan is committed; once moving, the drone sees it through.
+        if self._plan is None and self._can_defer(home_candidate, state, paths, times, home):
+            return None
+
         # Otherwise hold the existing plan while the threat set is unchanged
         # and it still scores safe. Re-deciding mid-dodge would waste the
         # drone's 0.13s of dead time, and constant re-targeting is the
@@ -154,6 +173,39 @@ class EvasionPlanner:
             threat_ids=frozenset(paths),
         )
         return self._plan
+
+    def _can_defer(
+        self,
+        home_candidate: Candidate,
+        state: DroneState,
+        paths: dict[int, PredictedPath],
+        times: np.ndarray,
+        home: np.ndarray,
+    ) -> bool:
+        """Is there still time to stay put and dodge later?
+
+        Compares how long until the soonest threat actually reaches us against
+        how long a dodge would take, keeping `commit_margin` times that as
+        slack. The margin is the dial between the two KPIs pulling in opposite
+        directions: waiting keeps Home Stabilization high, but spends the
+        buffer that protects survival if a prediction turns out wrong.
+        """
+        if self.config.commit_margin <= 0.0:
+            return False
+
+        # A dodge is only deferrable if the drone is actually home to defer at.
+        if float(np.linalg.norm(state.position - home)) > self.config.safety_radius:
+            return False
+
+        drone_path = self.agility.predict_path(state.position, home, times)
+        needed = self.agility.time_to_travel(self.config.safety_radius)
+        deadline = needed * self.config.commit_margin
+
+        for path in paths.values():
+            _, time_of_closest = closest_approach_between(drone_path, path.positions, times)
+            if time_of_closest <= deadline:
+                return False
+        return True
 
     def _generate_targets(
         self,

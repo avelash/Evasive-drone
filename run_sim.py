@@ -26,7 +26,7 @@ from threats.tracker import ObjectTracker
 # --- Scenario ---
 EVASION_ENABLED = True
 HOME = np.array([0.0, 0.0, 3.0])
-THREAT_SPEED = 16.0  # Phase 1 is the gentle one; later phases raise this
+THREAT_SPEED = 20.0  # Phase 1 is the gentle one; later phases raise this
 
 # --- "Settled at home" test, used to gate the next launch ---
 HOME_TOLERANCE = 0.20  # metres
