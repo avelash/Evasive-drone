@@ -4,8 +4,9 @@ Per the design review: 10 spheres, 7 aimed to collide and 3 deliberate
 decoys, fired strictly one at a time -- the next shot only launches once the
 drone has recovered and settled back at its home coordinate.
 
-Detection only: the tracker reports what it predicts, but the drone does not
-dodge yet. Evasion is the planner's job (not built).
+Full see-think-act loop: the tracker predicts, the planner decides, the
+hover controller executes. Set EVASION_ENABLED = False for a baseline run
+with detection only, to measure what the planner is actually buying.
 """
 
 import time
@@ -16,15 +17,17 @@ import numpy as np
 
 from common.state import DroneState, ThreatState
 from pid.hover_controller import HoverController, HoverControllerConfig
+from planner.planner import EvasionPlanner
 from threats.launcher import ThreatLauncher
 from threats.tracker import ObjectTracker
 
 # --- Scenario ---
+EVASION_ENABLED = True
 HOME = np.array([0.0, 0.0, 3.0])
 THREAT_COUNT = 10
 DECOY_SHOTS = {2, 5, 8}  # 3 non-colliding, so 7 aimed to hit
 SPAWN_RADIUS = 12.0
-THREAT_SPEED = 6.0
+THREAT_SPEED = 16.0  # Phase 1 is the gentle one; later phases raise this
 MISS_OFFSET = np.array([0.0, 3.0, 1.0])
 
 # --- "Settled at home" test, used to gate the next launch ---
@@ -45,6 +48,7 @@ DRONE_MASS = m.body("drone").mass[0]
 controller = HoverController(HoverControllerConfig(target=HOME, drone_mass=DRONE_MASS))
 launcher = ThreatLauncher(m, [f"threat_{i}" for i in range(THREAT_COUNT)])
 tracker = ObjectTracker(horizon_seconds=3.0, samples=30)
+planner = EvasionPlanner()
 
 
 def is_settled(state: DroneState) -> bool:
@@ -75,15 +79,38 @@ with mujoco.viewer.launch_passive(m, d) as viewer:
     in_flight = None  # pool index of the single active shot
     closest_approach = np.inf
     results = []
+    reported = False
+
+    # --- KPI accumulators ---
+    arc_length = 0.0  # Kinematic Efficiency: total distance flown
+    time_away = 0.0  # Home Stabilization: seconds outside the home envelope
+    previous_position = HOME.copy()
 
     while viewer.is_running():
         step_start = time.time()
         sim_time = step * m.opt.timestep
 
         state = DroneState.from_mujoco(d)
+
+        # --- think: what does the tracker see, and what should we do? ---
+        active = {
+            i: ThreatState.from_mujoco(d, *launcher.addresses[i])
+            for i in launcher.active_indices()
+        }
+        if EVASION_ENABLED:
+            plan = planner.plan(state, tracker.predict_all(active), HOME)
+            controller.set_target(plan.target if plan is not None else HOME)
+
+        # --- act ---
         d.ctrl[:] = controller.compute(state, dt=m.opt.timestep).as_array()
         mujoco.mj_step(m, d)
         viewer.sync()
+
+        # --- KPIs ---
+        arc_length += float(np.linalg.norm(d.qpos[0:3] - previous_position))
+        previous_position = np.array(d.qpos[0:3])
+        if np.linalg.norm(state.position - HOME) > HOME_TOLERANCE:
+            time_away += m.opt.timestep
 
         # --- track the shot in flight ---
         if in_flight is not None:
@@ -91,16 +118,8 @@ with mujoco.viewer.launch_passive(m, d) as viewer:
             closest_approach = min(
                 closest_approach, float(np.linalg.norm(threat.position - state.position))
             )
-            if step % 100 == 0:
-                path = tracker.predict_path(threat)
-                distances = np.linalg.norm(path.positions - state.position, axis=1)
-                nearest = distances.argmin()
-                if distances[nearest] < 2.0 and path.times[nearest] > 0.0:
-                    print(f"[{sim_time:6.2f}s]   incoming: predicted {distances[nearest]:.2f}m "
-                          f"in {path.times[nearest]:.2f}s")
-
             if in_flight in launcher.park_spent(d):
-                verdict = "HIT" if closest_approach < HIT_DISTANCE else "missed"
+                verdict = "HIT" if closest_approach < HIT_DISTANCE else "evaded"
                 results.append((len(results) + 1, closest_approach, verdict))
                 print(f"[{sim_time:6.2f}s] shot {len(results)} spent -- closest "
                       f"{closest_approach:.2f}m -> {verdict}")
@@ -110,7 +129,6 @@ with mujoco.viewer.launch_passive(m, d) as viewer:
         if is_settled(state):
             if settled_since is None:
                 settled_since = sim_time
-                print(f"[{sim_time:6.2f}s] drone settled at home")
         else:
             settled_since = None
 
@@ -136,12 +154,18 @@ with mujoco.viewer.launch_passive(m, d) as viewer:
                 in_flight = index
                 closest_approach = np.inf
                 settled_since = None
-        elif ready and shots_fired == THREAT_COUNT and results:
+        elif ready and shots_fired == THREAT_COUNT and not reported:
             hits = sum(1 for _, _, v in results if v == "HIT")
-            print(f"\n=== scenario complete: {hits}/{len(results)} hits ===")
+            mode = "evasion ON" if EVASION_ENABLED else "baseline (no evasion)"
+            print(f"\n=== scenario complete -- {mode} ===")
+            print(f"  shots speed      : {THREAT_SPEED:.2f} m/s")
+            print(f"  survival        : {len(results) - hits}/{len(results)} evaded, {hits} hits")
+            print(f"  distance flown  : {arc_length:.2f} m       (lower is better)")
+            print(f"  time off home   : {time_away:.2f} s of {sim_time:.2f}s "
+                  f"({100.0 * (1.0 - time_away / sim_time):.1f}% stabilised)")
             for n, dist, verdict in results:
-                print(f"  shot {n:2d}: closest {dist:5.2f}m  {verdict}")
-            results = []
+                print(f"    shot {n:2d}: closest {dist:5.2f}m  {verdict}")
+            reported = True
 
         step += 1
 

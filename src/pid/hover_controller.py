@@ -29,10 +29,15 @@ class HoverControllerConfig:
     drone_mass: float
     gravity: float = 9.81
     z_gains: PIDGains = field(default_factory=lambda: PIDGains(kp=8.0, kd=4.0))
-    xy_gains: PIDGains = field(default_factory=lambda: PIDGains(kp=2.0, kd=1.5))
-    attitude_gains: PIDGains = field(default_factory=lambda: PIDGains(kp=6.0, kd=1.0))
+    xy_gains: PIDGains = field(default_factory=lambda: PIDGains(kp=8.0, kd=3.5))
+    attitude_gains: PIDGains = field(default_factory=lambda: PIDGains(kp=10.0, kd=1.0))
     yaw_gains: PIDGains = field(default_factory=lambda: PIDGains(kp=4.0, kd=2.0))
-    max_tilt_rad: float = 0.26  # ~15 degrees
+    # ~35 degrees. Beyond the textbook "small angle" range, so the a = g*theta
+    # approximation below under-states the true a = g*tan(theta) by ~15% here.
+    # That error is in the safe direction (the drone accelerates harder than
+    # commanded) and DroneAgility is fitted to measured behaviour, not to the
+    # approximation, so the planner still predicts reach correctly.
+    max_tilt_rad: float = 0.61
     target_yaw: float = 0.0  # hold a fixed heading; nothing steers it yet
 
 

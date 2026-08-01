@@ -1,0 +1,211 @@
+"""Decides where the drone should be, given what the tracker predicts.
+
+Structure is "generate candidates, score them all, pick the cheapest safe
+one". Scoring is the part that never changes as scenarios get harder --
+it already evaluates every candidate against every threat, so dodging one
+sphere and dodging twenty use identical code. Only candidate generation
+grows richer for later phases.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from common.state import DroneState
+from planner.agility import DroneAgility
+from planner.geometry import closest_approach_between, escape_direction
+from threats.tracker import PredictedPath
+
+
+def _ring(count: int = 8) -> list[np.ndarray]:
+    """Evenly spaced horizontal directions, plus straight up and down.
+
+    Horizontal first because it is the cheapest way to move: climbing fights
+    gravity and descending runs out of room near the floor.
+    """
+    angles = np.linspace(0.0, 2.0 * np.pi, count, endpoint=False)
+    directions = [np.array([np.cos(a), np.sin(a), 0.0]) for a in angles]
+    directions.append(np.array([0.0, 0.0, 1.0]))
+    directions.append(np.array([0.0, 0.0, -1.0]))
+    return directions
+
+
+_RING_DIRECTIONS = _ring()
+
+
+@dataclass(frozen=True)
+class Candidate:
+    """A place the drone could go, and how it scored.
+
+    There is deliberately no separate "can the drone make it in time" flag:
+    safety is measured along the drone's *agility-limited* predicted path, so
+    a dodge the drone is too slow to complete already scores as unsafe. One
+    mechanism instead of two overlapping ones.
+    """
+
+    position: np.ndarray
+    safety: float  # metres of clearance from the nearest threat
+    cost: float  # metres from home -- what the KPIs penalise
+
+
+@dataclass(frozen=True)
+class EscapePlan:
+    """A committed decision: go here, because of these threats.
+
+    Holds a *decision*, never a prediction. Predictions are re-derived from
+    the current instant on every evaluation, so there is never a stale
+    horizon to accidentally compare against a fresh one.
+    """
+
+    target: np.ndarray
+    safety: float
+    threat_ids: frozenset[int] = field(default_factory=frozenset)
+
+
+@dataclass(frozen=True)
+class PlannerConfig:
+    safety_radius: float = 0.9  # clearance we try to achieve, metres
+    danger_radius: float = 0.9  # closer than this and we must act
+    escape_distances: tuple[float, ...] = (0.6, 1.0, 1.5)
+
+
+class EvasionPlanner:
+    """Turns predicted threat paths into a target position for the controller."""
+
+    def __init__(self, config: PlannerConfig | None = None, agility: DroneAgility | None = None):
+        self.config = config or PlannerConfig()
+        self.agility = agility or DroneAgility()
+        self._plan: EscapePlan | None = None
+
+    @property
+    def current_plan(self) -> EscapePlan | None:
+        return self._plan
+
+    def reset(self) -> None:
+        self._plan = None
+
+    def plan(
+        self,
+        state: DroneState,
+        paths: dict[int, PredictedPath],
+        home: np.ndarray,
+    ) -> EscapePlan | None:
+        """Where should the drone be right now?
+
+        Returns None when home is safe -- the drone goes back, which is what
+        keeps time-away-from-home (and therefore the Home Stabilization KPI)
+        small. Otherwise returns the cheapest position that clears the
+        threats.
+        """
+        home = np.asarray(home, dtype=float)
+
+        if not paths:
+            self._plan = None
+            return None
+
+        times = next(iter(paths.values())).times
+
+        # Going home is always checked first, every step. The moment home is
+        # safe again the plan is dropped, even mid-dodge -- lingering at an
+        # escape point once the threat has passed is pure Home Stabilization
+        # KPI loss for no survival benefit.
+        home_candidate = self._score(home, state, paths, times, home)
+        if home_candidate.safety >= self.config.danger_radius:
+            self._plan = None
+            return None
+
+        # Otherwise hold the existing plan while the threat set is unchanged
+        # and it still scores safe. Re-deciding mid-dodge would waste the
+        # drone's 0.13s of dead time, and constant re-targeting is the
+        # chattering the design review rejected in the subsumption
+        # alternative.
+        if self._plan is not None:
+            if self._plan.threat_ids == frozenset(paths):
+                held = self._score(self._plan.target, state, paths, times, home)
+                if held.safety >= self.config.safety_radius:
+                    return self._plan
+        self._plan = None
+
+        candidates = [home_candidate]
+        for target in self._generate_targets(state, paths, home):
+            candidates.append(self._score(target, state, paths, times, home))
+
+        chosen = self._choose(candidates)
+        self._plan = EscapePlan(
+            target=chosen.position,
+            safety=chosen.safety,
+            threat_ids=frozenset(paths),
+        )
+        return self._plan
+
+    def _generate_targets(
+        self,
+        state: DroneState,
+        paths: dict[int, PredictedPath],
+        home: np.ndarray,
+    ) -> list[np.ndarray]:
+        """Places worth considering.
+
+        Two sources. Per-threat escape directions are the cheap, precise
+        answer for a single threat -- minimum displacement, straight off the
+        track. But with several threats they are not enough: the escape from
+        one can point directly into another, so if those were the only
+        options every candidate could be bad. The compass ring fills that in
+        with directions no single threat suggested.
+
+        Adding directions here is how later phases get harder without
+        scoring or selection changing at all.
+        """
+        directions = [escape_direction(path, state.position) for path in paths.values()]
+        directions.extend(_RING_DIRECTIONS)
+
+        targets = []
+        for direction in directions:
+            for distance in self.config.escape_distances:
+                # From where the drone is now, and from home -- stepping
+                # aside from home is usually cheaper once it has drifted.
+                targets.append(state.position + direction * distance)
+                targets.append(home + direction * distance)
+        return targets
+
+    def _score(
+        self,
+        target: np.ndarray,
+        state: DroneState,
+        paths: dict[int, PredictedPath],
+        times: np.ndarray,
+        home: np.ndarray,
+    ) -> Candidate:
+        """Rate one candidate against every threat.
+
+        Safety compares the drone's *predicted path* to each threat's, sample
+        by sample at matched times -- so a target that is safe to stand at
+        but dangerous to travel to scores badly, as it should.
+        """
+        target = np.asarray(target, dtype=float)
+        drone_path = self.agility.predict_path(state.position, target, times)
+
+        safety = float("inf")
+        for path in paths.values():
+            distance, _ = closest_approach_between(drone_path, path.positions, times)
+            safety = min(safety, distance)
+
+        return Candidate(
+            position=target,
+            safety=safety,
+            cost=float(np.linalg.norm(target - home)),
+        )
+
+    def _choose(self, candidates: list[Candidate]) -> Candidate:
+        """Cheapest candidate that clears the threats; else best effort."""
+        safe = [c for c in candidates if c.safety >= self.config.safety_radius]
+        if safe:
+            return min(safe, key=lambda c: c.cost)
+
+        # Nothing fully clears the threat. Staying put would mean accepting a
+        # direct hit, so take whatever buys the most clearance -- a glancing
+        # blow beats a hit, and this is what stops fast Phase 3 threats
+        # degrading evasion to nothing at all.
+        return max(candidates, key=lambda c: c.safety)
