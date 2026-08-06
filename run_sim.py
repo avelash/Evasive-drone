@@ -17,6 +17,10 @@ Phase 2 runs to a clock instead. Shots overlap, and several aim at where the
 drone is *going* -- CUTOFF blocks the route home, LEAD leads the target -- so
 the drone is routinely dodging one threat while another is already inbound.
 
+Phase 3 escalates without end: volleys grow, speed up and tighten until the
+drone is finally hit. There is no time limit, because how long it lasts is
+the Time Survived KPI.
+
 --no-evasion leaves detection running but never dodges, which is the baseline
 the KPI numbers are measured against.
 """
@@ -38,22 +42,31 @@ from threats.tracker import ObjectTracker
 
 parser = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-parser.add_argument("--phase", type=int, choices=(1, 2), default=2,
-                    help="1 = sequential, 2 = timed and overlapping (default: 2)")
+parser.add_argument("--phase", type=int, choices=(1, 2, 3), default=2,
+                    help="1 = sequential, 2 = timed and overlapping, "
+                         "3 = escalating saturation until hit (default: 2)")
 parser.add_argument("--no-evasion", action="store_true",
                     help="detection only: measure the baseline the planner is beating")
 parser.add_argument("--headless", action="store_true",
                     help="no window, no real-time pacing: results in under a second")
+parser.add_argument("--ramp", type=int, default=40,
+                    help="phase 3 only: volleys to reach full intensity (default: 40)")
 args = parser.parse_args()
 
 PHASE = args.phase
 EVASION_ENABLED = not args.no_evasion
 HEADLESS = args.headless
-HEADLESS_STEP_LIMIT = 200_000  # ~400s of simulated time; a stuck run cannot hang
 HOME = np.array([0.0, 0.0, 3.0])
 
-SHOTS = scenarios.PHASE_1 if PHASE == 1 else scenarios.PHASE_2
+SHOTS = {1: scenarios.PHASE_1, 2: scenarios.PHASE_2}.get(PHASE, [])
 SHOT_COUNT = len(SHOTS)
+director = (
+    scenarios.Phase3Director(scenarios.Phase3Config(ramp_volleys=args.ramp))
+    if PHASE == 3 else None
+)
+# Phase 3 ends only when the drone is hit, so this is a safety net against a
+# headless run that somehow never resolves -- not a time limit on the score.
+HEADLESS_STEP_LIMIT = 1_000_000 if PHASE == 3 else 200_000
 
 # --- "Settled at home" test (Phase 1 gates each launch on this) ---
 HOME_TOLERANCE = 0.20  # metres
@@ -69,7 +82,8 @@ mujoco.mj_forward(m, d)
 
 DRONE_MASS = m.body("drone").mass[0]
 controller = HoverController(HoverControllerConfig(target=HOME, drone_mass=DRONE_MASS))
-launcher = ThreatLauncher(m, [f"threat_{i}" for i in range(10)])
+THREAT_POOL = 20  # Phase 3 keeps far more in the air at once than 1 or 2
+launcher = ThreatLauncher(m, [f"threat_{i}" for i in range(THREAT_POOL)])
 tracker = ObjectTracker(horizon_seconds=3.0, samples=30)
 planner = EvasionPlanner()
 
@@ -106,6 +120,8 @@ with viewer_context as viewer:
     settled_since = None
     in_flight = {}  # pool index -> shot number
     closest = {}  # shot number -> closest approach so far
+    labels = {}  # shot number -> label (phase 3 generates these on the fly)
+    struck = set()  # shots that actually made contact, recorded on impact
     results = []
     reported = False
 
@@ -114,16 +130,25 @@ with viewer_context as viewer:
     time_away = 0.0  # Home Stabilization: seconds outside the home envelope
     previous_position = HOME.copy()
 
-    print(f"=== Phase {PHASE}: {SHOT_COUNT} shots, "
-          f"{'timed / overlapping' if PHASE == 2 else 'sequential'} ===")
+    description = {
+        1: f"{SHOT_COUNT} shots, sequential",
+        2: f"{SHOT_COUNT} shots, timed / overlapping",
+        3: f"escalating volleys ({args.ramp} to full intensity), runs until hit",
+    }[PHASE]
+    print(f"=== Phase {PHASE}: {description} ===")
 
-    # With a viewer the user decides when to stop; headless, the scenario
-    # ends when every shot has been resolved (with a cap so a stuck run
-    # cannot spin forever).
+    # Once the scenario is over it is over, window or not. With a viewer the
+    # run lingers a few seconds so the aftermath is visible instead of the
+    # window vanishing the instant the drone is clipped.
+    LINGER_AFTER_END = 3.0
+    finish_at = None
+
     def still_running() -> bool:
-        if viewer is not None:
-            return viewer.is_running()
-        return not reported and step < HEADLESS_STEP_LIMIT
+        if viewer is not None and not viewer.is_running():
+            return False
+        if finish_at is not None:
+            return sim_time < finish_at
+        return step < HEADLESS_STEP_LIMIT
 
     while still_running():
         step_start = time.time()
@@ -153,18 +178,28 @@ with viewer_context as viewer:
             time_away += m.opt.timestep
 
         # --- track every shot in flight ---
+        # A hit registers the moment contact happens, not later when the
+        # sphere finally lands and gets recycled -- otherwise the run would
+        # keep firing volleys at a drone that has already been struck.
         for index, shot_no in list(in_flight.items()):
             threat = ThreatState.from_mujoco(d, *launcher.addresses[index])
             gap = float(np.linalg.norm(threat.position - state.position))
             closest[shot_no] = min(closest[shot_no], gap)
+            if gap < HIT_DISTANCE and shot_no not in struck:
+                struck.add(shot_no)
+                print(f"[{sim_time:6.2f}s] *** HIT by shot {shot_no} "
+                      f"({labels.get(shot_no, '?')}) at {gap:.2f}m ***")
         for index in launcher.park_spent(d):
             if index in in_flight:
                 shot_no = in_flight.pop(index)
                 gap = closest[shot_no]
-                verdict = "HIT" if gap < HIT_DISTANCE else "evaded"
+                verdict = "HIT" if shot_no in struck else "evaded"
                 results.append((shot_no, gap, verdict))
-                print(f"[{sim_time:6.2f}s] shot {shot_no} spent -- closest "
-                      f"{gap:.2f}m -> {verdict}")
+                # Stay quiet once the summary has printed: the run is over and
+                # these are just leftovers finishing their arc.
+                if verdict == "evaded" and not reported:
+                    print(f"[{sim_time:6.2f}s] shot {shot_no} spent -- closest "
+                          f"{gap:.2f}m -> evaded")
 
         if is_settled(state):
             if settled_since is None:
@@ -172,8 +207,17 @@ with viewer_context as viewer:
         else:
             settled_since = None
 
-        # --- launch policy: Phase 2 runs to the clock, Phase 1 waits ---
-        if fired < SHOT_COUNT:
+        # --- launch policy ---
+        #   phase 1: wait for the drone to settle back home
+        #   phase 2: run to a fixed clock, overlapping
+        #   phase 3: escalating volleys generated on the fly
+        # Nothing new is launched once the scenario has ended.
+        due = []
+        if reported:
+            pass
+        elif director is not None:
+            due = director.due(sim_time, state, HOME)
+        elif fired < SHOT_COUNT:
             shot = SHOTS[fired]
             if shot.fire_at is not None:
                 ready = sim_time >= shot.fire_at
@@ -184,32 +228,70 @@ with viewer_context as viewer:
                     and sim_time - settled_since >= SETTLE_DWELL
                 )
             if ready:
-                index = launcher.launch(
-                    d,
-                    start=shot.spawn_point(),
-                    target=scenarios.aim_point(shot, state, HOME),
-                    speed=shot.speed,
-                )
-                if index is not None:
-                    fired += 1
-                    in_flight[index] = fired
-                    closest[fired] = np.inf
-                    settled_since = None
-                    print(f"[{sim_time:6.2f}s] shot {fired}/{SHOT_COUNT}: {shot.label} "
-                          f"({shot.speed:.0f} m/s, {len(in_flight)} in flight)")
+                due = [shot]
 
-        # --- report once everything has landed ---
-        if not reported and len(results) == SHOT_COUNT:
-            hits = sum(1 for _, _, v in results if v == "HIT")
+        for shot in due:
+            index = launcher.launch(
+                d,
+                start=shot.spawn_point(),
+                target=scenarios.aim_point(shot, state, HOME),
+                speed=shot.speed,
+            )
+            if index is None:
+                continue  # pool exhausted; skip rather than fail
+            fired += 1
+            in_flight[index] = fired
+            closest[fired] = np.inf
+            labels[fired] = shot.label
+            settled_since = None
+            if director is None:
+                print(f"[{sim_time:6.2f}s] shot {fired}/{SHOT_COUNT}: {shot.label} "
+                      f"({shot.speed:.0f} m/s, {len(in_flight)} in flight)")
+        if due and director is not None:
+            print(f"[{sim_time:6.2f}s] volley of {len(due)} at "
+                  f"{due[0].speed:.0f}-{max(s.speed for s in due):.0f} m/s "
+                  f"({len(in_flight)} in flight)")
+
+        # --- finish ---
+        if PHASE == 3:
+            # Time Survived, straight from the KPI definition: the run ends at
+            # the first collision and nowhere else.
+            done = bool(struck)
+        else:
+            done = len(results) == SHOT_COUNT
+
+        if not reported and done:
+            # Fold in anything still airborne, so the summary is not missing
+            # the shots that were mid-flight when the run ended.
+            for index, shot_no in in_flight.items():
+                results.append((shot_no, closest[shot_no],
+                                "HIT" if shot_no in struck else "in flight"))
+            hits = len(struck)
             mode = "evasion ON" if EVASION_ENABLED else "baseline (no evasion)"
             print(f"\n=== Phase {PHASE} complete -- {mode} ===")
-            print(f"  survival        : {len(results) - hits}/{len(results)} evaded, {hits} hits")
+            if PHASE == 3:
+                print(f"  TIME SURVIVED   : {sim_time:.2f} s")
+                print(f"  shots faced     : {fired}, of which {len(results)} resolved")
+                print(f"  volleys survived: {director.volleys_fired}  "
+                      f"(intensity {100 * director.progress:.0f}% of the ramp)")
+            else:
+                print(f"  survival        : {len(results) - hits}/{len(results)} evaded, "
+                      f"{hits} hits")
             print(f"  distance flown  : {arc_length:.2f} m       (lower is better)")
             print(f"  time off home   : {time_away:.2f} s of {sim_time:.2f}s "
                   f"({100.0 * (1.0 - time_away / sim_time):.1f}% stabilised)")
-            for n, gap, verdict in sorted(results):
-                print(f"    shot {n:2d}: {SHOTS[n - 1].label:24s} {gap:5.2f}m  {verdict}")
+            if PHASE == 3:
+                near = sorted(results, key=lambda r: r[1])[:5]
+                print("  closest calls   :")
+                for n, gap, verdict in near:
+                    print(f"    shot {n:3d}: {labels.get(n, '?'):16s} {gap:5.2f}m  {verdict}")
+            else:
+                for n, gap, verdict in sorted(results):
+                    print(f"    shot {n:2d}: {labels.get(n, '?'):24s} {gap:5.2f}m  {verdict}")
             reported = True
+            # Headless stops here; with a window, linger so the aftermath is
+            # visible rather than the viewer disappearing on impact.
+            finish_at = sim_time + (LINGER_AFTER_END if viewer is not None else 0.0)
 
         step += 1
 

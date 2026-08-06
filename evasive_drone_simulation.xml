@@ -99,6 +99,46 @@
             <freejoint name="threat_9_root"/>
             <geom name="threat_9_geom" type="sphere" size="0.15" mass="2.0" rgba="1 0 0 1"/>
         </body>
+        <body name="threat_10" pos="30 33 0.15">
+            <freejoint name="threat_10_root"/>
+            <geom name="threat_10_geom" type="sphere" size="0.15" mass="2.0" rgba="1 0 0 1"/>
+        </body>
+        <body name="threat_11" pos="32 33 0.15">
+            <freejoint name="threat_11_root"/>
+            <geom name="threat_11_geom" type="sphere" size="0.15" mass="2.0" rgba="1 0 0 1"/>
+        </body>
+        <body name="threat_12" pos="34 33 0.15">
+            <freejoint name="threat_12_root"/>
+            <geom name="threat_12_geom" type="sphere" size="0.15" mass="2.0" rgba="1 0 0 1"/>
+        </body>
+        <body name="threat_13" pos="36 33 0.15">
+            <freejoint name="threat_13_root"/>
+            <geom name="threat_13_geom" type="sphere" size="0.15" mass="2.0" rgba="1 0 0 1"/>
+        </body>
+        <body name="threat_14" pos="38 33 0.15">
+            <freejoint name="threat_14_root"/>
+            <geom name="threat_14_geom" type="sphere" size="0.15" mass="2.0" rgba="1 0 0 1"/>
+        </body>
+        <body name="threat_15" pos="40 33 0.15">
+            <freejoint name="threat_15_root"/>
+            <geom name="threat_15_geom" type="sphere" size="0.15" mass="2.0" rgba="1 0 0 1"/>
+        </body>
+        <body name="threat_16" pos="42 33 0.15">
+            <freejoint name="threat_16_root"/>
+            <geom name="threat_16_geom" type="sphere" size="0.15" mass="2.0" rgba="1 0 0 1"/>
+        </body>
+        <body name="threat_17" pos="44 33 0.15">
+            <freejoint name="threat_17_root"/>
+            <geom name="threat_17_geom" type="sphere" size="0.15" mass="2.0" rgba="1 0 0 1"/>
+        </body>
+        <body name="threat_18" pos="46 33 0.15">
+            <freejoint name="threat_18_root"/>
+            <geom name="threat_18_geom" type="sphere" size="0.15" mass="2.0" rgba="1 0 0 1"/>
+        </body>
+        <body name="threat_19" pos="48 33 0.15">
+            <freejoint name="threat_19_root"/>
+            <geom name="threat_19_geom" type="sphere" size="0.15" mass="2.0" rgba="1 0 0 1"/>
+        </body>
     </worldbody>
 
     <actuator>
