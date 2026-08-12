@@ -130,6 +130,42 @@ correctly does nothing.
 
 ---
 
+## Round 4 — planning inside the timing budget
+
+**Problem.** Adding fault supervision made the cost visible: a Phase 3 run
+logged **235 budget overruns, worst 44 ms**, against a 2 ms physics step. This
+is the "Trajectory Optimization Latency" risk from the design review, measured
+rather than predicted. The cause was shape, not algorithm — a replan weighs
+~110 candidates against every live threat, and doing that one numpy call at a
+time is dominated by per-call overhead.
+
+**Change.** Score in bulk instead of looping: `predict_paths` builds every
+candidate trajectory at once, `min_separation_batch` closes every candidate
+against a threat at once, and `_score_all` combines them. The single-target
+versions now delegate to the batch ones, so there is one implementation rather
+than two that could drift.
+
+**Outcome.**
+
+| | worst plan | overruns |
+|---|---|---|
+| Phase 1 | 21.1 ms → **1.97 ms** | 3 → **0** |
+| Phase 2 | — → **2.28 ms** | — → **0** |
+| Phase 3 | 44.1 ms → **24.3 ms** | 235 → **3** |
+
+Verified bit-identical to the loop version — zero difference across
+min-separation, path prediction, and all 110 candidates of a real scoring
+call. This was a speed change only, not a behaviour change.
+
+**And the measurement itself was wrong.** The budget check used wall-clock
+time, which cannot tell "the planner is slow" from "the machine is busy": with
+the viewer attached, the renderer preempting the thread made a ~2 ms plan
+measure **170 ms**. It now uses CPU time, so the number means the same thing
+on a loaded laptop as an idle one. A blocked planner is no longer mistaken for
+an expensive one — there is a test for exactly that.
+
+---
+
 ## KPI outcomes
 
 Phase 1 scenario, 10 shots (4 dead-on, 3 grazing, 3 decoys):

@@ -96,19 +96,44 @@ class DroneAgility:
         Returns an (N, 3) array aligned with `times`, ready to compare
         against a threat's PredictedPath.positions.
         """
-        start = np.asarray(start, dtype=float)
         target = np.asarray(target, dtype=float)
-        offset = target - start
-        total_distance = float(np.linalg.norm(offset))
-        if total_distance < 1e-9:
-            return np.repeat(start[np.newaxis, :], len(times), axis=0)
+        return self.predict_paths(start, target[np.newaxis, :], times)[0]
 
-        direction = offset / total_distance
-        travelled = self._travel_profile(total_distance, np.asarray(times, dtype=float))
-        return start + travelled[:, np.newaxis] * direction
+    def predict_paths(
+        self,
+        start: np.ndarray,
+        targets: np.ndarray,
+        times: np.ndarray,
+    ) -> np.ndarray:
+        """predict_path for many targets at once: (C, 3) targets -> (C, T, 3).
+
+        The planner scores every candidate against every threat on a replan,
+        so this is the hot path. Same maths as the single-target version, laid
+        out so numpy does it in a few large operations instead of hundreds of
+        tiny ones.
+        """
+        start = np.asarray(start, dtype=float)
+        targets = np.atleast_2d(np.asarray(targets, dtype=float))
+        times = np.asarray(times, dtype=float)
+
+        offsets = targets - start  # (C, 3)
+        distances = np.linalg.norm(offsets, axis=1)  # (C,)
+
+        # A target the drone is already sitting on has no direction; hold still.
+        moving = distances > 1e-9
+        safe = np.where(moving, distances, 1.0)
+        directions = offsets / safe[:, np.newaxis]
+
+        travelled = self._travel_profiles(distances, times)  # (C, T)
+        travelled = np.where(moving[:, np.newaxis], travelled, 0.0)
+        return start + travelled[:, :, np.newaxis] * directions[:, np.newaxis, :]
 
     def _travel_profile(self, distance: float, times: np.ndarray) -> np.ndarray:
-        """Distance along the straight line to the target at each of `times`.
+        """Distance travelled at each of `times`, for one target distance."""
+        return self._travel_profiles(np.array([distance], dtype=float), times)[0]
+
+    def _travel_profiles(self, distances: np.ndarray, times: np.ndarray) -> np.ndarray:
+        """Travel profiles for many target distances: (C,) and (T,) -> (C, T).
 
         Closed form rather than a stepped simulation, because the planner
         evaluates this for every candidate on every replan and a loop here
@@ -123,6 +148,10 @@ class DroneAgility:
 
         The loop is under-damped (zeta ~ 0.62), so that second term also
         reproduces the real overshoot instead of stopping dead on target.
+
+        Only the command-limited part depends on the target distance, so the
+        expensive trig is computed once over `times` and reused for every
+        candidate.
         """
         moving = np.maximum(np.asarray(times, dtype=float) - self.dead_time, 0.0)
 
@@ -136,7 +165,7 @@ class DroneAgility:
             )
         else:  # critically or over-damped: no overshoot
             shape = 1.0 - np.exp(-omega * moving) * (1.0 + omega * moving)
-        command_limited = distance * shape
 
-        accel_limited = 0.5 * self.lateral_accel * moving**2
+        command_limited = np.asarray(distances, dtype=float)[:, None] * shape[None, :]
+        accel_limited = (0.5 * self.lateral_accel * moving**2)[None, :]
         return np.minimum(command_limited, accel_limited)

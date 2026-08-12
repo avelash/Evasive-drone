@@ -50,6 +50,34 @@ def _min_separation(separation: np.ndarray, times: np.ndarray) -> tuple[float, f
     return float(distances[nearest]), float(segment_times[nearest])
 
 
+def min_separation_batch(separations: np.ndarray, times: np.ndarray) -> np.ndarray:
+    """Same segment-refined minimum as _min_separation, for many pairs at once.
+
+    `separations` is (C, T, 3) -- C candidate trajectories, each sampled at
+    the same T times -- and the result is (C,) closest approaches. The planner
+    scores ~100 candidates against every threat on each replan, and doing that
+    one numpy call at a time is dominated by per-call overhead rather than by
+    the arithmetic. Batching turns hundreds of tiny calls into a handful of
+    large ones.
+    """
+    if separations.shape[1] < 2:
+        return np.linalg.norm(separations[:, 0, :], axis=1)
+
+    start = separations[:, :-1, :]  # (C, T-1, 3)
+    delta = separations[:, 1:, :] - start
+    delta_sq = np.einsum("ctj,ctj->ct", delta, delta)
+
+    # Where delta is ~zero the bodies are not moving relative to each other,
+    # so the segment minimum is just its start point (s = 0).
+    moving = delta_sq > 1e-18
+    safe = np.where(moving, delta_sq, 1.0)
+    s = -np.einsum("ctj,ctj->ct", start, delta) / safe
+    s = np.clip(np.where(moving, s, 0.0), 0.0, 1.0)
+
+    closest = start + s[..., None] * delta
+    return np.linalg.norm(closest, axis=2).min(axis=1)
+
+
 def closest_approach_to_point(path: PredictedPath, point: np.ndarray) -> tuple[float, float]:
     """Nearest the threat gets to a fixed location, as (distance, time).
 

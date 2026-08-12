@@ -15,7 +15,11 @@ import numpy as np
 
 from common.state import DroneState
 from planner.agility import DroneAgility
-from planner.geometry import closest_approach_between, escape_direction
+from planner.geometry import (
+    closest_approach_between,
+    escape_direction,
+    min_separation_batch,
+)
 from threats.tracker import PredictedPath
 
 
@@ -163,8 +167,10 @@ class EvasionPlanner:
         self._plan = None
 
         candidates = [home_candidate]
-        for target in self._generate_targets(state, paths, home):
-            candidates.append(self._score(target, state, paths, times, home))
+        candidates.extend(
+            self._score_all(self._generate_targets(state, paths, home),
+                            state, paths, times, home)
+        )
 
         chosen = self._choose(candidates)
         self._plan = EscapePlan(
@@ -245,25 +251,44 @@ class EvasionPlanner:
         times: np.ndarray,
         home: np.ndarray,
     ) -> Candidate:
-        """Rate one candidate against every threat.
+        """Rate one candidate against every threat."""
+        return self._score_all([target], state, paths, times, home)[0]
+
+    def _score_all(
+        self,
+        targets: list[np.ndarray],
+        state: DroneState,
+        paths: dict[int, PredictedPath],
+        times: np.ndarray,
+        home: np.ndarray,
+    ) -> list[Candidate]:
+        """Rate every candidate against every threat, in one pass.
 
         Safety compares the drone's *predicted path* to each threat's, sample
-        by sample at matched times -- so a target that is safe to stand at
-        but dangerous to travel to scores badly, as it should.
+        by sample at matched times -- so a target that is safe to stand at but
+        dangerous to travel to scores badly, as it should.
+
+        Done in bulk rather than per candidate: a replan weighs ~100 options
+        against every live threat, and one numpy call per pair is dominated by
+        call overhead, which is what pushed replans past the per-step timing
+        budget.
         """
-        target = np.asarray(target, dtype=float)
-        drone_path = self.agility.predict_path(state.position, target, times)
+        if not targets:
+            return []
 
-        safety = float("inf")
+        stacked = np.asarray(targets, dtype=float)  # (C, 3)
+        drone_paths = self.agility.predict_paths(state.position, stacked, times)  # (C, T, 3)
+
+        safety = np.full(len(stacked), np.inf)
         for path in paths.values():
-            distance, _ = closest_approach_between(drone_path, path.positions, times)
-            safety = min(safety, distance)
+            separations = drone_paths - path.positions[np.newaxis, :, :]
+            safety = np.minimum(safety, min_separation_batch(separations, times))
 
-        return Candidate(
-            position=target,
-            safety=safety,
-            cost=float(np.linalg.norm(target - home)),
-        )
+        costs = np.linalg.norm(stacked - np.asarray(home, dtype=float), axis=1)
+        return [
+            Candidate(position=stacked[i], safety=float(safety[i]), cost=float(costs[i]))
+            for i in range(len(stacked))
+        ]
 
     def _choose(self, candidates: list[Candidate]) -> Candidate:
         """Cheapest candidate that clears the threats; else best effort."""
