@@ -166,24 +166,72 @@ an expensive one — there is a test for exactly that.
 
 ---
 
+## Round 5 — the Home Stabilization metric was measuring the wrong thing
+
+The design review defines Home Stabilization as *"the total percentage of
+runtime the drone maintains positioning inside the defined boundary envelope"*.
+That is binary, and binary metrics saturate. Under sustained attack the drone
+is almost never inside a 0.2 m envelope, so the score collapses toward zero and
+stops distinguishing "hovering just outside" from "flung across the arena" —
+there is no credit for getting most of the way home.
+
+Worse, it ranks the wrong system first:
+
+| Phase 2 | in envelope | hits |
+|---|---|---|
+| planner | 31.1% | **0** |
+| no evasion | **49.6%** | 4 |
+
+Standing still and taking four hits scores *better* than dodging all ten,
+because a drone that never leaves home never leaves the envelope. Phase 1 is
+the same story more quietly — 69.9% vs 66.5% for a system that took seven hits.
+
+**Change.** Report **mean distance from home** (time-weighted) and **peak
+distance** alongside the original percentage. Both are continuous, so every
+metre of getting back counts, and neither can be gamed by refusing to move.
+
+The committed definition is kept rather than replaced: swapping a metric
+because it flatters the result is not analysis. It is reported next to the one
+that actually discriminates, and this is the justification.
+
+**Outcome.** The new measures separate the systems cleanly, in the right
+direction, on every scenario:
+
+| | mean off home | peak |
+|---|---|---|
+| Phase 1, planner | **0.22 m** | **1.47 m** |
+| Phase 1, no evasion | 0.54 m | 4.30 m |
+| Phase 2, planner | **0.52 m** | **1.60 m** |
+| Phase 2, no evasion | 1.47 m | 8.51 m |
+
+Peak turns out to be the sharpest discriminator of the three — it is the "did
+you ever get flung across the arena" number, and a hit is what produces one.
+
+---
+
 ## KPI outcomes
 
-Phase 1 scenario, 10 shots (4 dead-on, 3 grazing, 3 decoys):
+Phase 1 and 2: 10 shots each. Phase 3 runs until the drone is hit.
 
-| | hits | distance flown | stabilised |
-|---|---|---|---|
-| no evasion, 6 m/s | 7/10 | 54.6 m | 59.5% |
-| final, 6 m/s | **0/10** | **15.5 m** | **69.9%** |
-| final, 16 m/s | **0/10** | 19.2 m | 61.6% |
-| final, 20 m/s | **0/10** | 18.6 m | 63.6% |
-| final, 25 m/s | 3/10 | 24.7 m | 60.7% |
+| | survival | distance flown | mean off home | peak | in envelope |
+|---|---|---|---|---|---|
+| Phase 1, no evasion | 3/10 | 47.96 m | 0.54 m | 4.30 m | 66.5% |
+| **Phase 1, planner** | **10/10** | **15.46 m** | **0.22 m** | **1.47 m** | 69.9% |
+| Phase 2, no evasion | 6/10 | 32.49 m | 1.47 m | 8.51 m | 49.6% |
+| **Phase 2, planner** | **10/10** | **13.86 m** | **0.52 m** | **1.60 m** | 31.1% |
+| **Phase 3, planner** | **43.5 s survived** | 82.52 m | 1.21 m | 3.62 m | 8.3% |
 
-The tuning improved all three KPIs together rather than trading between them.
-Most of the baseline's 54.6 m is *involuntary* travel from being knocked
-around; the final ~16 m is deliberate, minimal dodging.
+The tuning improved survival, distance and closeness-to-home together rather
+than trading between them. Most of a baseline run's distance is *involuntary*
+travel from being knocked around; the planner's is deliberate, minimal dodging.
+
+Phase 3 is the clearest case for the new metric: 8.3% "stabilised" reads like
+a system falling apart, while a mean of 1.21 m and a peak of 3.62 m describe
+what actually happened — tight dodges and immediate returns, under continuous
+attack from escalating volleys, for 43 seconds.
 
 Overall: survivable threat speed roughly **doubled** (~10 → 20 m/s) while
-distance flown fell by **72%** and stabilisation rose **10 points**.
+distance flown fell by **68%** and mean distance from home by **59%**.
 
 ---
 

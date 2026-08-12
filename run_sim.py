@@ -135,6 +135,13 @@ with viewer_context as viewer:
     # --- KPI accumulators ---
     arc_length = 0.0  # Kinematic Efficiency: total distance flown
     time_away = 0.0  # Home Stabilization: seconds outside the home envelope
+    # Time inside the envelope is the metric the design review commits to, but
+    # it is binary: under sustained attack the drone is almost never inside it,
+    # so the score saturates near zero and stops distinguishing "hovering just
+    # outside" from "flung across the arena". Mean distance is continuous, so
+    # every metre of getting back toward home still counts for something.
+    distance_integral = 0.0
+    furthest_from_home = 0.0
     previous_position = HOME.copy()
 
     description = {
@@ -179,8 +186,11 @@ with viewer_context as viewer:
             # --- KPIs ---
             arc_length += float(np.linalg.norm(d.qpos[0:3] - previous_position))
             previous_position = np.array(d.qpos[0:3])
-            if np.linalg.norm(state.position - HOME) > HOME_TOLERANCE:
+            offset = float(np.linalg.norm(state.position - HOME))
+            if offset > HOME_TOLERANCE:
                 time_away += m.opt.timestep
+            distance_integral += offset * m.opt.timestep
+            furthest_from_home = max(furthest_from_home, offset)
 
             # --- track every shot in flight ---
             # A hit registers the moment contact happens, not later when the
@@ -283,8 +293,10 @@ with viewer_context as viewer:
                     print(f"  survival        : {len(results) - hits}/{len(results)} evaded, "
                           f"{hits} hits")
                 print(f"  distance flown  : {arc_length:.2f} m       (lower is better)")
-                print(f"  time off home   : {time_away:.2f} s of {sim_time:.2f}s "
-                      f"({100.0 * (1.0 - time_away / sim_time):.1f}% stabilised)")
+                print(f"  mean off home   : {distance_integral / max(sim_time, 1e-9):.2f} m "
+                      f"(peak {furthest_from_home:.2f} m)   (lower is better)")
+                print(f"  time in envelope: {100.0 * (1.0 - time_away / sim_time):.1f}% "
+                      f"({time_away:.2f} s outside of {sim_time:.2f} s)")
                 if PHASE == 3:
                     near = sorted(results, key=lambda r: r[1])[:5]
                     print("  closest calls   :")
