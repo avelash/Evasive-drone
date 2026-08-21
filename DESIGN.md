@@ -1,0 +1,374 @@
+# Evasive Drone — Design Document
+
+Course 20973, Workshop in Autonomous Systems Simulation.
+
+A quadcopter holds a fixed home coordinate, detects incoming projectiles,
+predicts their paths, dodges the ones that threaten it, and returns. This
+document covers the architecture, the scenarios, the measurements, and the
+decisions that did not survive contact with the data.
+
+Implementation history is in [TUNING.md](TUNING.md); install and run
+instructions in [README.md](README.md).
+
+---
+
+## 1. Requirements
+
+**Functional**
+
+| | |
+|---|---|
+| **Detection** | Poll simulation state every physics step and monitor the trajectory of external objects. |
+| **Evasion** | Determine whether a predicted trajectory is a threat, and if so perform a minimal evasive manoeuvre. |
+| **Retention** | Maintain a stable fixed home coordinate and return there after any disturbance. |
+
+**Technical**
+
+- Python 3.11 with native MuJoCo bindings and NumPy.
+- The see-think-act cycle must fit a hard timing budget matching the
+  simulation step rate (2 ms).
+- Newtonian kinematics for trajectory projection; escape computed as a
+  perpendicular displacement from the threat's path.
+
+---
+
+## 2. Architecture
+
+The chosen design is **Tracker & Planner** — predictive rather than reactive.
+The alternative considered was a reactive subsumption stack (priority layers
+with an arbitrator), rejected because it chatters: the moment a threat leaves
+the sensor window, evasion releases and control returns to "go home", which
+can drive the drone back into danger. It also has no temporal awareness, so
+dodging one sphere can move into the path of another.
+
+```
+  MuJoCo (qpos / qvel)
+          |
+          v
+  [ State ]        DroneState, ThreatState -- decouples everything
+          |        below from the simulator
+          v
+  [ Tracker ]      projects each threat forward:
+          |        p(t) = p0 + v0*t + 0.5*g*t^2
+          v
+  [ Planner ]      generates candidate escape positions,
+          |        scores every one against every threat,
+          |        picks the cheapest that clears them
+          v
+  [ Supervisor ]   fault isolation: nothing above the
+          |        controller may break flight
+          v
+  [ Controller ]   cascaded PID: position -> attitude
+          |
+          v
+  [ Mixer ]        thrust + roll/pitch/yaw -> 4 motor commands
+```
+
+### Layer responsibilities
+
+**State** (`src/common/state.py`) converts MuJoCo's flat arrays into
+`DroneState` and `ThreatState`. Because the layers above depend on these
+rather than on MuJoCo, the entire control and planning stack is testable
+without a simulator — which is why all 116 tests run in under a second.
+
+**Tracker** (`src/threats/tracker.py`) projects each threat over a 3 s
+horizon. Threats are unpowered and drag is not modelled, so this is *exact*
+rather than estimated — the payoff of the idealised-radar decision. The
+tracker deliberately knows nothing about the drone: "where will this go" has
+one objective answer, independent of who is asking.
+
+**Planner** (`src/planner/`) is candidate generation plus scoring. Scoring is
+the invariant: it already evaluates every candidate against *every* threat, so
+one sphere and twenty use identical code. Only candidate generation grows for
+harder scenarios. Three pieces:
+
+- `geometry.py` — closest approach and escape directions, pure functions.
+- `agility.py` — a calibrated model of how fast the drone can actually reach a
+  given target. This is what stops the planner promising dodges it cannot
+  deliver.
+- `planner.py` — generation, scoring, selection, plan locking.
+
+**Supervisor** (`src/supervisor.py`) ranks the layers by trust: the controller
+always runs and its output is checked; the planner may raise, stall or return
+nonsense and is isolated; a constant hover command is the floor. Losing
+evasion is survivable, losing flight is not.
+
+**Controller** (`src/pid/`) is a cascaded PID — an outer position loop
+producing a desired tilt, an inner attitude loop achieving it, plus altitude
+and heading. One generic `PIDController` is reused for all six axes.
+
+### Sequence, one physics step
+
+```
+  read qpos/qvel        ->  DroneState, ThreatState
+  tracker.predict_all   ->  {threat_id: PredictedPath}
+  planner.plan          ->  EscapePlan | None   (None = go home)
+  controller.set_target ->  position setpoint
+  controller.compute    ->  RotorCommand
+  mixer                 ->  d.ctrl[0..3]
+  mj_step               ->  physics advances 2 ms
+```
+
+---
+
+## 3. Key design decisions
+
+### 3.1 Compare two moving bodies, never a body against a point
+
+`PredictedPath.times` is relative — "seconds from now" — so the same array
+means different absolute moments on different steps. Two consequences shape
+the whole planner:
+
+**Scoring predicts the drone's path too.** Judging a candidate as a static
+position ignores that the drone takes ~0.8 s to get there: it could fly
+*through* a threat en route and still score as safe. Both trajectories are
+sampled at the same times and compared element-wise.
+
+**Decisions are stored; predictions never are.** A plan holds a target
+position, and its validity is re-derived from the current instant on every
+evaluation. Comparing mismatched horizons is therefore structurally
+impossible.
+
+*Known limit:* a 3 s horizon cannot see a threat reaching the escape point at
+4 s. Dodges take ~1 s, so the margin is comfortable, but it is an assumption
+rather than a guarantee.
+
+### 3.2 Sub-sample accuracy
+
+The tracker samples 30 points over 3 s — one every 0.104 s. Taking the minimum
+over those samples assumes the threat does not move far between them, which
+fails exactly when it matters most:
+
+| threat speed | naive sampled minimum | true closest approach |
+|---|---|---|
+| 6 m/s | 0.21 m | 0.00 m |
+| 25 m/s | 0.83 m | 0.00 m |
+| 40 m/s | **1.86 m** | 0.00 m |
+
+At 40 m/s a dead-on shot appears to miss by 1.86 m — a comfortable clearance —
+and the planner would take no action at all. **The error grows with speed, so
+the fastest threats were the most invisible.** Closest approach is now solved
+analytically between samples: each consecutive pair is treated as a segment
+and minimised in closed form.
+
+### 3.3 Minimal displacement, and when to abandon it
+
+Escape direction is taken perpendicular to the threat's track, which is the
+minimum-displacement escape by construction — any other direction needs more
+travel for the same clearance. Selection then takes the *cheapest* candidate
+that clears the threats, cost being distance from home. Both KPIs are encoded
+directly in the scoring rather than pursued separately.
+
+When nothing clears them, the planner takes the reachable option with the most
+clearance rather than giving up: a glancing blow beats a direct hit, and this
+is what stops fast Phase 3 threats degrading evasion to nothing.
+
+### 3.4 Deferring the commitment
+
+The planner is greedy per step — it answers "where should I be heading right
+now", with no way to represent "wait, then dodge". Measured against a 6 m/s
+threat it committed **1.97 s before impact for a dodge needing 0.50 s**,
+parking off-station for no reason.
+
+Home is now also accepted while there is still time to dodge later. The margin
+is the dial between two KPIs pulling in opposite directions: waiting keeps the
+drone home, but spends the buffer that protects survival if a prediction is
+wrong. Swept across the full scenario, 2.5× the required dodge time beat
+always-dodging on *every* metric rather than trading between them.
+
+### 3.5 Plan locking
+
+Once committed, a plan is held while the threat set is unchanged and it has
+not degraded. Two reasons: the drone has a 0.06 s dead time before it moves at
+all, so re-deciding mid-dodge wastes the only budget it has; and constant
+re-targeting is precisely the chattering that disqualified the subsumption
+alternative.
+
+---
+
+## 4. Simulation scenarios
+
+| | Phase 1 | Phase 2 | Phase 3 |
+|---|---|---|---|
+| shots | 10 | 10 | unbounded |
+| timing | sequential, waits for home | fixed clock, overlapping | escalating volleys |
+| aiming | home, with grazes and decoys | + CUTOFF and LEAD | all four, coordinated |
+| ends | after 10 shots | after 10 shots | on first hit |
+
+**Aiming modes.** `HOME` and `DRONE` are naive — they only know where
+something is now. `CUTOFF` aims at the midpoint between drone and home,
+attacking the space it must fly back through. `LEAD` is a classic intercept,
+projecting the drone forward by the shot's flight time.
+
+The distinction is not academic. Against a non-evading baseline, the naive
+"aim at the drone" shots **missed** a drone that was already moving, while
+CUTOFF and LEAD both landed. In Phase 3, LEAD is the shot that lands the
+killing hit in every run.
+
+**Phase 3 escalation is volley-driven, not time-driven.** Difficulty is a
+function of volleys *survived*, so the drone earns each step up. Volleys grow
+from 2 shots to 5, speed climbs from 7 m/s without limit, and intervals
+shorten below the shots' own flight times so there is never a quiet moment to
+recover in. Within a volley, shots start staggered — arriving one after
+another — and converge on simultaneous at full intensity, with complementary
+aims so one covers where the drone is, another the way home, another where it
+is heading.
+
+Escalation is deliberately **unbounded**. Volley size and interval have
+physical floors, but speed keeps rising, which is what guarantees the run
+terminates and Time Survived always has a value.
+
+---
+
+## 5. Performance metrics
+
+| KPI | Definition |
+|---|---|
+| **Time Survived** | Simulation runtime before the first collision (Phase 3). |
+| **Home Stabilization** | Time inside the home envelope, plus **mean and peak distance from home**. |
+| **Kinematic Efficiency** | Integrated arc length of the drone's actual path. |
+
+### Why Home Stabilization gained two more measures
+
+The originally committed definition — percentage of runtime inside a fixed
+envelope — is binary, and binary metrics saturate. Under sustained attack the
+drone is almost never inside a 0.2 m envelope, so the score collapses toward
+zero and stops distinguishing "hovering just outside" from "flung across the
+arena".
+
+Worse, it ranks the wrong system first:
+
+| Phase 2 | in envelope | hits |
+|---|---|---|
+| planner | 31.1% | **0** |
+| no evasion | **49.6%** | 4 |
+
+Standing still and taking four hits scores *better* than dodging all ten,
+because a drone that never leaves home never leaves the envelope. Mean and
+peak distance are continuous, cannot be gamed by refusing to move, and
+separate the systems by 2.5–3× in the correct direction. The original
+percentage is still reported — swapping a metric because it flatters the
+result is not analysis.
+
+### Results
+
+| | survival | distance flown | mean off home | peak | in envelope |
+|---|---|---|---|---|---|
+| Phase 1, no evasion | 3/10 | 47.96 m | 0.54 m | 4.30 m | 66.5% |
+| **Phase 1** | **10/10** | **15.46 m** | **0.22 m** | **1.47 m** | 69.9% |
+| Phase 2, no evasion | 6/10 | 32.49 m | 1.47 m | 8.51 m | 49.6% |
+| **Phase 2** | **10/10** | **13.86 m** | **0.52 m** | **1.60 m** | 31.1% |
+| **Phase 3** | **43.5 s** | 82.52 m | 1.21 m | 3.62 m | 8.3% |
+
+Most of a baseline run's distance is *involuntary* — the drone being knocked
+around. The planner's is deliberate, minimal dodging.
+
+Phase 3 is the clearest case for the added measures: 8.3% "stabilised" reads
+like a system falling apart, while a mean of 1.21 m and a peak of 3.62 m
+describe what actually happened — tight dodges and immediate returns, under
+continuous attack, for 43 seconds.
+
+---
+
+## 6. Challenges, and what happened to them
+
+### Trajectory optimisation latency — real, and fixed
+
+Predicted in the design review, and it materialised: a Phase 3 run logged
+**235 budget overruns, worst 44 ms**, against a 2 ms physics step. The cause
+was shape rather than algorithm — a replan weighs ~110 candidates against every
+live threat, and one NumPy call per pair is dominated by call overhead.
+Scoring is now batched.
+
+| | worst plan | overruns |
+|---|---|---|
+| Phase 1 | 21.1 ms → **1.97 ms** | 3 → **0** |
+| Phase 2 | → **2.28 ms** | **0** |
+| Phase 3 | 44.1 ms → **24.3 ms** | 235 → **3** |
+
+Verified bit-identical to the previous implementation: a speed change only.
+
+*The measurement was also wrong.* The budget check used wall-clock time, which
+cannot separate "the planner is slow" from "the machine is busy" — with the
+viewer attached, renderer preemption made a ~2 ms plan measure **170 ms**. It
+now uses CPU time.
+
+### Planner freezes — mitigated by isolation
+
+The `try/finally` fallback from the design review is implemented, and
+generalised into the supervisor. Exceptions in tracker or planner fall back to
+holding home; exceptions in the controller fall back to a constant hover
+command; non-finite states and motor values are rejected before they spread.
+On any exit path the motors are left holding stable hover.
+
+Verified by fault injection: with the planner raising on **every call for 3500
+consecutive steps**, the drone held station at z = 3.000, 0.000 m from home.
+
+*Honest scope:* this catches exceptions, bad values and budget overruns. A true
+infinite loop in-process would need a watchdog thread, which is not
+implemented — the planner has no unbounded loops by construction (fixed
+candidate count, fixed sample count), so hangs are structurally excluded rather
+than defended against.
+
+### Proximity emergency burst — built, measured, rejected
+
+The design review proposed bypassing the optimiser for a maximum-effort
+impulse when a threat gets close. It was implemented and swept over 18
+threshold combinations. **Every one was worse than leaving it off**: Phase 3
+survival 43.5 s off, 42.9 s at best, 28.5 s at worst.
+
+The shape of the result is the finding — the tightest trigger scored best
+precisely because it almost never fired. Two reasons: the burst's one idea
+(aim far so the position loop stays saturated) was already in the planner,
+which aims further when short of time; and a burst is blind to every threat
+but the one it flees, so in a coordinated volley it dives away from one sphere
+and into the next.
+
+It is kept in the code, disabled by default, with tests pinning the mechanism
+and the default. Deleting it would leave this document claiming an untested
+mitigation.
+
+---
+
+## 7. Self-evaluation
+
+**What worked.** The architectural bet paid off: because scoring evaluates
+every candidate against every threat from the start, Phase 2 required *no*
+planner changes at all — multi-threat worked on first contact. Separating the
+control stack from MuJoCo made 116 tests run in under a second, which is what
+made five rounds of tuning affordable.
+
+**What I got wrong, and how it was caught.** Three of the most consequential
+bugs were found by review questions rather than by tests:
+
+- Candidates were scored as static positions, ignoring that the drone must
+  *travel* to them — so a target that was safe to stand at but dangerous to
+  reach scored as safe.
+- The agility model assumed a flat-out charge, when the proportional position
+  loop actually moves slower toward nearer targets. The planner chose cheap
+  0.6 m dodges believing they were as quick as large ones; they delivered a
+  third of the displacement.
+- The Home Stabilization metric ranked the failing system above the working
+  one.
+
+The common thread is that all three were *plausible* and produced numbers that
+looked reasonable. Tests confirmed the code did what it was written to do;
+they could not tell that what it was written to do was wrong.
+
+**What I would do differently.** The tuning was reactive — each round fixed
+what the last one exposed. Measuring the drone's actual step response *before*
+writing the planner would have caught the agility-model error immediately,
+since the planner was built on an assumption about the controller that was
+never checked against it.
+
+**Known limitations.**
+
+- The 3 s horizon cannot see threats arriving later than that.
+- Minimum-displacement dodging is efficient but *predictable*: LEAD shots
+  exploit it, and are what land the killing hit in every Phase 3 run. This is a
+  genuine tension between the survival and efficiency KPIs.
+- Phase 3 replans still exceed the per-step budget occasionally (3 steps in
+  21,766); the remainder are first-call warmup.
+- `escape_direction` picks the nearest sampled point rather than the true
+  perpendicular foot, so seed directions can be a few degrees off. Low impact,
+  since candidates are scored afterwards and the compass ring covers the rest.
