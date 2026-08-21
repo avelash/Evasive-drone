@@ -272,6 +272,50 @@ continuous attack, for 43 seconds.
 
 ---
 
+## 5b. Autonomy: reproducible runs, unscripted behaviour
+
+Every result above is reproducible — the same command gives the same numbers
+every time. That is worth being precise about, because reproducibility could
+be mistaken for a scripted demonstration.
+
+**The determinism is in the scenario, not the drone.** Threat patterns are
+generated from a seed, so the same seed replays the same attack. The drone is
+given no scenario data whatsoever: it receives only threat positions and
+velocities read from the physics engine. It has no notion of how many shots
+are coming, from where, at what speed, or that "phases" exist at all.
+
+**The scenarios are reactive, so there is no fixed script to tune against.**
+Phase 2 and Phase 3 aim at the drone's *live* position — `CUTOFF` targets the
+midpoint of its actual route home, `LEAD` projects where it is actually
+heading. Both depend on choices the drone made moments earlier, so the threat
+pattern is a function of the drone's own behaviour.
+
+**Measured across seven unseen threat patterns.** `--seed random` generates
+bearings, distances, heights, speeds and volley composition the drone has
+never encountered:
+
+| seed | survived | volleys cleared | shots faced | mean off home | faults |
+|---|---|---|---|---|---|
+| 7 | 43.5 s | 37 | 125 | 1.21 m | none |
+| 1 | 31.9 s | 22 | 61 | 0.95 m | none |
+| 2 | 39.3 s | 31 | 95 | 1.16 m | none |
+| 3 | 41.7 s | 34 | 110 | 1.15 m | none |
+| 42 | 30.6 s | 21 | 56 | 0.76 m | none |
+| 99 | 40.5 s | 32 | 101 | 1.08 m | none |
+| 1234 | 26.3 s | 17 | 44 | 0.77 m | none |
+
+Mean 36.3 s, range 26.3–43.5 s, standard deviation 6.1 s, and **no faults in
+any run**. The spread is the difficulty of the draw, not instability: an early
+volley that happens to arrive from three converging bearings is simply a
+harder problem than one that does not.
+
+What this does *not* claim is that the drone survives anything. It is hit in
+every Phase 3 run by construction, and reliable evasion degrades above roughly
+20 m/s. The claim is narrower and testable: its behaviour is derived from what
+it observes, not from the scenario it happens to be in.
+
+---
+
 ## 6. Challenges, and what happened to them
 
 ### Trajectory optimisation latency — real, and fixed

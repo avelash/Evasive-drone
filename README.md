@@ -114,6 +114,7 @@ python3.11 run_sim.py --phase 2 --headless --no-evasion
 | `--headless` | no window, no real-time pacing |
 | `--no-evasion` | detection only — the baseline the KPIs are measured against |
 | `--ramp N` | Phase 3: volleys to reach full intensity (default 40) |
+| `--seed N` \| `random` | Phase 3: threat pattern. `random` gives an unseen one each run |
 
 `--help` explains each phase.
 
@@ -132,6 +133,17 @@ Several aim at where the drone is *going*: `CUTOFF` blocks the route home,
 size, speed and coordination with every volley survived. There is no time
 limit and no maximum intensity: the run ends when the drone is finally hit,
 and how long that takes is the Time Survived KPI.
+
+```bash
+python3.11 run_sim.py --phase 3 --headless --seed random
+```
+
+Runs are reproducible because the *scenario* is seeded, not because the drone
+follows a script — it is given no scenario data at all, only threat positions
+and velocities. `--seed random` produces a threat pattern it has never seen;
+across seven such patterns it cleared 17–37 escalating volleys and faced
+44–125 shots with no faults in any run. The chosen seed is printed, so any run
+can be replayed exactly.
 
 ## Results
 

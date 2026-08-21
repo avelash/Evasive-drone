@@ -52,7 +52,23 @@ parser.add_argument("--headless", action="store_true",
                     help="no window, no real-time pacing: results in under a second")
 parser.add_argument("--ramp", type=int, default=40,
                     help="phase 3 only: volleys to reach full intensity (default: 40)")
+parser.add_argument("--seed", default="7",
+                    help="phase 3 only: threat-pattern seed, or 'random' for a fresh "
+                         "one every run (the chosen seed is printed, so any run can "
+                         "be reproduced)")
 args = parser.parse_args()
+
+# A random seed makes every run a threat pattern the drone has never seen:
+# different bearings, distances, heights, speeds and volley composition. The
+# drone is given no scenario data at all -- it only ever sees threat positions
+# and velocities -- so this is the check that it is reacting rather than
+# following a script it was tuned against.
+if str(args.seed).lower() == "random":
+    SEED = int(np.random.SeedSequence().entropy % 100000)
+    RANDOM_SEED = True
+else:
+    SEED = int(args.seed)
+    RANDOM_SEED = False
 
 PHASE = args.phase
 EVASION_ENABLED = not args.no_evasion
@@ -62,7 +78,7 @@ HOME = np.array([0.0, 0.0, 3.0])
 SHOTS = {1: scenarios.PHASE_1, 2: scenarios.PHASE_2}.get(PHASE, [])
 SHOT_COUNT = len(SHOTS)
 director = (
-    scenarios.Phase3Director(scenarios.Phase3Config(ramp_volleys=args.ramp))
+    scenarios.Phase3Director(scenarios.Phase3Config(ramp_volleys=args.ramp, seed=SEED))
     if PHASE == 3 else None
 )
 # Phase 3 ends only when the drone is hit, so this is a safety net against a
@@ -147,7 +163,8 @@ with viewer_context as viewer:
     description = {
         1: f"{SHOT_COUNT} shots, sequential",
         2: f"{SHOT_COUNT} shots, timed / overlapping",
-        3: f"escalating volleys ({args.ramp} to full intensity), runs until hit",
+        3: (f"escalating volleys ({args.ramp} to full intensity), runs until hit"
+            f"  [seed {SEED}{', random' if RANDOM_SEED else ''}]"),
     }[PHASE]
     print(f"=== Phase {PHASE}: {description} ===")
 
@@ -286,6 +303,8 @@ with viewer_context as viewer:
                 print(f"\n=== Phase {PHASE} complete -- {mode} ===")
                 if PHASE == 3:
                     print(f"  TIME SURVIVED   : {sim_time:.2f} s")
+                    print(f"  threat seed     : {SEED}"
+                          f"{'  (random)' if RANDOM_SEED else ''}")
                     print(f"  shots faced     : {fired}, of which {len(results)} resolved")
                     print(f"  volleys survived: {director.volleys_fired}  "
                           f"(intensity {100 * director.progress:.0f}% of the ramp)")
