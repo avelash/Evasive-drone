@@ -209,6 +209,47 @@ you ever get flung across the arena" number, and a hit is what produces one.
 
 ---
 
+## Round 6 — the emergency burst, built and rejected
+
+The design review proposes a *"proximity-based emergency burst"*: when
+something is about to hit, bypass the optimiser and fire a maximum-effort
+impulse straight off the threat's track. It was implemented and measured.
+
+**It never helped.** Eighteen threshold combinations, every one worse than
+leaving it off:
+
+| burst config | Phase 3 survived | Phase 3 distance |
+|---|---|---|
+| **off** | **43.5 s** | **82.5 m** |
+| best (t<0.20 s, miss<0.45 m, aim 2 m) | 42.9 s | 83.7 m |
+| t<0.40 s, miss<0.70 m, aim 5 m | 41.7 s | 119.0 m |
+| worst (t<0.40 s, miss<0.70 m, aim 2 m) | 28.5 s | 45.4 m |
+
+The pattern is the finding: **the tightest trigger scored best precisely
+because it almost never fired.** Every step toward firing more made things
+worse, down to 34% worse survival at the extreme. Phase 1 told the same story
+in distance flown — 15.5 m off, up to 24.2 m on.
+
+Two reasons, both predictable in hindsight:
+
+- **Its one trick was already there.** The burst's insight is "aim far so the
+  position loop stays saturated", but Round 2 had already added long options
+  to `escape_distances` for exactly that reason, and scoring picks them when
+  time is short. The burst offered nothing the planner could not already do.
+- **It is blind to every threat but one.** That is what "bypasses
+  optimization" means, and it is fine against a single sphere. Against a
+  coordinated volley it dives away from one shot and into the next, while the
+  scored path weighs all of them at once. Phase 3 suffered most, which is
+  exactly where the volleys are.
+
+**Kept in the code, disabled by default** (`PlannerConfig.burst_enabled`), with
+tests pinning both the mechanism and the default. It is a mitigation the
+approved design named, so the measurement is the deliverable — deleting it
+would leave the design document claiming something untested, and shipping it
+enabled would trade 15% of Phase 3 survival for a slide.
+
+---
+
 ## KPI outcomes
 
 Phase 1 and 2: 10 shots each. Phase 3 runs until the drone is hit.

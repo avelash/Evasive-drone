@@ -17,6 +17,7 @@ from common.state import DroneState
 from planner.agility import DroneAgility
 from planner.geometry import (
     closest_approach_between,
+    closest_approach_to_point,
     escape_direction,
     min_separation_batch,
 )
@@ -94,6 +95,27 @@ class PlannerConfig:
     # aim further to move fast enough, and overshoots more on the way back.
     commit_margin: float = 2.5
 
+    # --- proximity emergency burst (measured, and off by default) ---
+    # The idea: when something is about to hit, stop deliberating and go flat
+    # out, straight off the threat's track. It was implemented and swept over
+    # 18 threshold combinations, and *every one* was worse than leaving it off
+    # -- Phase 3 survival 43.5s off versus 42.9s at best and 28.5s at worst.
+    #
+    # Two reasons, both visible in the sweep. The normal search already aims
+    # further when it is short of time (that is what the long escape_distances
+    # are for), so the burst's one trick is not new. And a burst is blind to
+    # every threat but the one it is fleeing, which in a coordinated volley
+    # means it can dive straight into the next sphere -- the scored path
+    # weighs all of them and does not. Tellingly, the tightest trigger scored
+    # best precisely because it almost never fired.
+    #
+    # Kept, disabled, because it is a mitigation the design review proposed:
+    # the measurement is the result, not the absence of the feature.
+    burst_enabled: bool = False
+    burst_time: float = 0.40  # seconds to impact
+    burst_miss: float = 0.70  # predicted clearance, metres
+    burst_distance: float = 5.0  # aim far: a distant target keeps the tilt maxed
+
 
 class EvasionPlanner:
     """Turns predicted threat paths into a target position for the controller."""
@@ -102,6 +124,7 @@ class EvasionPlanner:
         self.config = config or PlannerConfig()
         self.agility = agility or DroneAgility()
         self._plan: EscapePlan | None = None
+        self._bursting = False
 
     @property
     def current_plan(self) -> EscapePlan | None:
@@ -109,6 +132,7 @@ class EvasionPlanner:
 
     def reset(self) -> None:
         self._plan = None
+        self._bursting = False
 
     def plan(
         self,
@@ -130,6 +154,17 @@ class EvasionPlanner:
             return None
 
         times = next(iter(paths.values())).times
+
+        # Emergency override, checked before anything else. When something is
+        # about to connect there is no time to weigh options, and the normal
+        # search is optimising for KPIs that are about to stop mattering.
+        burst = self._emergency_escape(state, paths, times, home)
+        if burst is not None:
+            if not self._bursting or self._plan is None:
+                self._plan = burst  # commit once, then see it through
+                self._bursting = True
+            return self._plan
+        self._bursting = False
 
         # Going home is always checked first, every step. The moment home is
         # safe again the plan is dropped, even mid-dodge -- lingering at an
@@ -179,6 +214,50 @@ class EvasionPlanner:
             threat_ids=frozenset(paths),
         )
         return self._plan
+
+    def _emergency_escape(
+        self,
+        state: DroneState,
+        paths: dict[int, PredictedPath],
+        times: np.ndarray,
+        home: np.ndarray,
+    ) -> EscapePlan | None:
+        """Flat-out dodge when something is about to hit, or None.
+
+        Deliberately not a search. The normal path picks the *cheapest* safe
+        option, and cheap means a short hop -- which the proportional position
+        loop executes slowly, because it eases off as it nears its target.
+        That trade is right when there is time and wrong when there is not.
+
+        So this aims deliberately far: a distant target keeps the controller
+        commanding maximum tilt for the whole dodge instead of backing off
+        early. Direction is straight off the incoming track, which is the
+        shortest way out of its path.
+        """
+        if not self.config.burst_enabled:
+            return None
+
+        # The threat that arrives soonest, among those that will actually be
+        # close. Sorting by time rather than distance matters: a nearer miss
+        # that lands later is the less urgent problem.
+        soonest = None
+        for path in paths.values():
+            miss, when = closest_approach_to_point(path, state.position)
+            if miss <= self.config.burst_miss and 0.0 <= when <= self.config.burst_time:
+                if soonest is None or when < soonest[0]:
+                    soonest = (when, path)
+
+        if soonest is None:
+            return None
+
+        _, path = soonest
+        direction = escape_direction(path, state.position)
+        target = state.position + direction * self.config.burst_distance
+        return EscapePlan(
+            target=target,
+            safety=self._score(target, state, paths, times, home).safety,
+            threat_ids=frozenset(paths),
+        )
 
     def _can_defer(
         self,

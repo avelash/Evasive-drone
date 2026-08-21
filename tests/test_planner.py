@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 from common.state import DroneState
 from planner.planner import EvasionPlanner, PlannerConfig
@@ -220,3 +221,65 @@ def test_truly_unavoidable_threat_does_not_pretend():
     # Must not crash, and must not claim a clearance it cannot achieve --
     # whatever it tries here is still a hit.
     assert plan is None or plan.safety < 0.05
+
+
+# --- proximity emergency burst -------------------------------------------
+# Measured across 18 threshold combinations and off by default: every one was
+# worse than leaving it off. These tests pin the mechanism and the default, so
+# a future change to either is deliberate rather than accidental.
+
+
+def test_burst_is_disabled_by_default():
+    assert PlannerConfig().burst_enabled is False
+
+
+def test_burst_fires_on_an_imminent_close_threat():
+    planner = EvasionPlanner(PlannerConfig(burst_enabled=True, burst_distance=5.0))
+    state = hovering_at_home()
+    # arrives in ~0.25s, dead on
+    imminent = straight_path(start=[1.0, 0.0, 3.0], velocity=[-4.0, 0.0, 0.0])
+
+    plan = planner.plan(state, {0: imminent}, HOME)
+
+    assert plan is not None
+    # aims far, which is what keeps the controller at maximum tilt
+    assert np.linalg.norm(plan.target - state.position) == pytest.approx(5.0, rel=1e-6)
+
+
+def test_burst_ignores_a_threat_that_is_not_yet_imminent():
+    planner = EvasionPlanner(PlannerConfig(burst_enabled=True))
+    state = hovering_at_home()
+    # same geometry, but seconds away rather than fractions of one
+    distant = straight_path(start=[10.0, 0.0, 3.0], velocity=[-4.0, 0.0, 0.0])
+
+    planner.plan(state, {0: distant}, HOME)
+
+    assert planner._bursting is False
+
+
+def test_burst_direction_is_off_the_threats_track():
+    planner = EvasionPlanner(PlannerConfig(burst_enabled=True))
+    state = hovering_at_home()
+    imminent = straight_path(start=[1.2, 0.5, 3.0], velocity=[-4.0, 0.0, 0.0])
+
+    plan = planner.plan(state, {0: imminent}, HOME)
+
+    assert plan is not None
+    heading = plan.target - state.position
+    heading /= np.linalg.norm(heading)
+    # Straight off the track: no component along the threat's direction of
+    # travel, and pointing away from the side it passes.
+    assert abs(float(np.dot(heading, [1.0, 0.0, 0.0]))) < 0.05
+    assert heading[1] < 0.0  # threat passes at +y, so escape is toward -y
+
+
+def test_burst_is_held_rather_than_re_aimed_every_step():
+    """Re-deciding mid-burst would waste the drone's dead time."""
+    planner = EvasionPlanner(PlannerConfig(burst_enabled=True))
+    state = hovering_at_home()
+    imminent = straight_path(start=[1.0, 0.0, 3.0], velocity=[-4.0, 0.0, 0.0])
+
+    first = planner.plan(state, {0: imminent}, HOME)
+    second = planner.plan(state, {0: imminent}, HOME)
+
+    assert second is first
