@@ -6,7 +6,10 @@ coordinate — built for **Course 20973, Workshop in Autonomous Systems
 Simulation**.
 
 Design rationale, measurements and the reasoning behind each decision are in
-[DESIGN.md](DESIGN.md); the tuning history is in [TUNING.md](TUNING.md).
+[DESIGN.md](DESIGN.md); the tuning history is in [TUNING.md](TUNING.md); the
+reflective analysis in [SELF_EVALUATION.md](SELF_EVALUATION.md). A slide-form
+operating guide is in [OPERATING_GUIDE.pdf](OPERATING_GUIDE.pdf), and the
+mid-semester design review in [docs/](docs/).
 
 ---
 
