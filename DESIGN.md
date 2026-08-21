@@ -7,8 +7,10 @@ predicts their paths, dodges the ones that threaten it, and returns. This
 document covers the architecture, the scenarios, the measurements, and the
 decisions that did not survive contact with the data.
 
-Implementation history is in [TUNING.md](TUNING.md); install and run
-instructions in [README.md](README.md).
+Implementation history is in [TUNING.md](TUNING.md), self-evaluation in
+[SELF_EVALUATION.md](SELF_EVALUATION.md), install and run instructions in
+[README.md](README.md). The original design review presented at mid-semester
+is in [docs/](docs/).
 
 ---
 
@@ -332,43 +334,5 @@ mitigation.
 
 ## 7. Self-evaluation
 
-**What worked.** The architectural bet paid off: because scoring evaluates
-every candidate against every threat from the start, Phase 2 required *no*
-planner changes at all — multi-threat worked on first contact. Separating the
-control stack from MuJoCo made 116 tests run in under a second, which is what
-made five rounds of tuning affordable.
-
-**What I got wrong, and how it was caught.** Three of the most consequential
-bugs were found by review questions rather than by tests:
-
-- Candidates were scored as static positions, ignoring that the drone must
-  *travel* to them — so a target that was safe to stand at but dangerous to
-  reach scored as safe.
-- The agility model assumed a flat-out charge, when the proportional position
-  loop actually moves slower toward nearer targets. The planner chose cheap
-  0.6 m dodges believing they were as quick as large ones; they delivered a
-  third of the displacement.
-- The Home Stabilization metric ranked the failing system above the working
-  one.
-
-The common thread is that all three were *plausible* and produced numbers that
-looked reasonable. Tests confirmed the code did what it was written to do;
-they could not tell that what it was written to do was wrong.
-
-**What I would do differently.** The tuning was reactive — each round fixed
-what the last one exposed. Measuring the drone's actual step response *before*
-writing the planner would have caught the agility-model error immediately,
-since the planner was built on an assumption about the controller that was
-never checked against it.
-
-**Known limitations.**
-
-- The 3 s horizon cannot see threats arriving later than that.
-- Minimum-displacement dodging is efficient but *predictable*: LEAD shots
-  exploit it, and are what land the killing hit in every Phase 3 run. This is a
-  genuine tension between the survival and efficiency KPIs.
-- Phase 3 replans still exceed the per-step budget occasionally (3 steps in
-  21,766); the remainder are first-call warmup.
-- `escape_direction` picks the nearest sampled point rather than the true
-  perpendicular foot, so seed directions can be a few degrees off. Low impact,
-  since candidates are scored afterwards and the compass ring covers the rest.
+Development process, challenges and lessons learned are in
+[SELF_EVALUATION.md](SELF_EVALUATION.md).
