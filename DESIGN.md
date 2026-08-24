@@ -71,7 +71,9 @@ dodging one sphere can move into the path of another.
 **State** (`src/common/state.py`) converts MuJoCo's flat arrays into
 `DroneState` and `ThreatState`. Because the layers above depend on these
 rather than on MuJoCo, the entire control and planning stack is testable
-without a simulator — which is why all 116 tests run in under a second.
+without a simulator — which is why the suite runs in under a second. Only the
+5 kill-geometry tests load the model, and those check the kill radius against
+the airframe declared in the MJCF, so reading it from there is the point.
 
 **Tracker** (`src/threats/tracker.py`) projects each threat over a 3 s
 horizon. Threats are unpowered and drag is not modelled, so this is *exact*
@@ -226,9 +228,28 @@ terminates and Time Survived always has a value.
 
 | KPI | Definition |
 |---|---|
-| **Time Survived** | Simulation runtime before the first collision (Phase 3). |
+| **Time Survived** | Simulation runtime before the first kill (Phase 3). |
 | **Home Stabilization** | Time inside the home envelope, plus **mean and peak distance from home**. |
 | **Kinematic Efficiency** | Integrated arc length of the drone's actual path. |
+
+### What counts as a kill
+
+Anything closer than **0.45 m, centre to centre**, is a kill. That is not a
+mujoco contact: it is the rotor-disc radius — the rotors sit at (±0.3, ±0.3),
+so the discs reach 0.424 m out. The drone is scored as though they were real
+spinning rotors, because a sphere inside one has gone through a propeller, and
+a quadrotor that loses a propeller is down.
+
+The rotors are `<site>` elements, so they are drawn but never collide. The only
+geometry that does collide is a 0.1 m hub and two 0.02 m arms reaching 0.3 m
+along x and y. A kill can therefore look like a miss on screen, with visible
+air between the sphere and the frame. So every kill logs the actual distance,
+and whether the airframe was really touched:
+
+```
+*** HIT by shot 60 (v22 lead) at 0.44m -- bubble entry, 0.20m clear of the frame ***
+*** HIT by shot 1 (slow opener -> home) at 0.44m -- airframe contact, 0.02m into the frame ***
+```
 
 ### Why Home Stabilization gained two more measures
 

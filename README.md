@@ -20,7 +20,7 @@ it is worth being precise about who did what, because the split is not the
 obvious one.
 
 **The assistant wrote the code and ran the tests.** Nearly every line in
-`src/` was typed by it, along with the 116 tests and the benchmark scripts
+`src/` was typed by it, along with the 121 tests and the benchmark scripts
 behind every number in these documents.
 
 **I owned the design, the review and the direction.** The architecture was
@@ -84,8 +84,9 @@ Check it worked:
 pytest
 ```
 
-Expect **116 passed**. The suite needs no simulator — every test builds its
-own inputs — so it runs in well under a second.
+Expect **121 passed**, in well under a second. Every test builds its own
+inputs and needs no simulator, apart from the 5 in `test_impact.py`, which
+check the kill radius against the airframe geometry in the MJCF.
 
 ## Run
 
@@ -115,6 +116,7 @@ python3.11 run_sim.py --phase 2 --headless --no-evasion
 | `--no-evasion` | detection only — the baseline the KPIs are measured against |
 | `--ramp N` | Phase 3: volleys to reach full intensity (default 40) |
 | `--seed N` \| `random` | Phase 3: threat pattern. `random` gives an unseen one each run |
+| `--fly-on S` | Phase 3: after the kill, keep simulating S seconds to see whether the killing shot actually touches the airframe. Diagnostic — the KPI is unaffected |
 
 `--help` explains each phase.
 
@@ -172,5 +174,5 @@ src/
   planner/planner.py        candidate generation and scoring
   supervisor.py             fault isolation around the control loop
   scenarios.py              Phase 1/2 shot lists, Phase 3 director
-tests/                      116 tests, no simulator required
+tests/                      121 tests; only test_impact.py loads the model
 ```

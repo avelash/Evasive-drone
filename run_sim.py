@@ -38,6 +38,7 @@ from common.state import DroneState, ThreatState
 from pid.hover_controller import HoverController, HoverControllerConfig
 from planner.planner import EvasionPlanner
 from supervisor import FlightSupervisor
+from threats.impact import StrikeClassifier
 from threats.launcher import ThreatLauncher
 from threats.tracker import ObjectTracker
 
@@ -52,6 +53,10 @@ parser.add_argument("--headless", action="store_true",
                     help="no window, no real-time pacing: results in under a second")
 parser.add_argument("--ramp", type=int, default=40,
                     help="phase 3 only: volleys to reach full intensity (default: 40)")
+parser.add_argument("--fly-on", type=float, default=0.0, metavar="SECONDS",
+                    help="phase 3 only: after the kill, keep simulating this long "
+                         "instead of stopping, so the killing shot's true clearance "
+                         "can be measured. Diagnostic; does not affect the KPI")
 parser.add_argument("--seed", default="7",
                     help="phase 3 only: threat-pattern seed, or 'random' for a fresh "
                          "one every run (the chosen seed is printed, so any run can "
@@ -71,6 +76,10 @@ else:
     RANDOM_SEED = False
 
 PHASE = args.phase
+# Phase 3 stops the instant the kill radius breaks, which is before the shot
+# has finished its pass -- so its clearance reading is the trigger instant and
+# nothing more. --fly-on keeps the clock running to settle the question.
+FLY_ON = max(0.0, args.fly_on)
 EVASION_ENABLED = not args.no_evasion
 HEADLESS = args.headless
 HOME = np.array([0.0, 0.0, 3.0])
@@ -90,7 +99,21 @@ HOME_TOLERANCE = 0.20  # metres
 SPEED_TOLERANCE = 0.20  # m/s
 SPIN_TOLERANCE = 0.20  # rad/s
 SETTLE_DWELL = 1.0  # must stay settled this long before the next shot
-HIT_DISTANCE = 0.45  # closer than this counts as a collision
+
+# --- What counts as a kill ---
+# Scored on centre-to-centre range, not on mujoco contact. 0.45m is the rotor
+# disc: the rotors sit at (+/-0.3, +/-0.3), 0.424m out, plus their 0.03m
+# marker. A sphere with its centre inside that disc has gone through a
+# propeller, and a quadrotor that loses a propeller is down -- so it is a kill
+# even though the rotors are <site> elements that never collide.
+#
+# The consequence is that a kill is not always a visible collision. The
+# airframe that does collide is a 0.1m hub and two 0.02m arms reaching 0.3m
+# along x and y, so at 0.44m a shot down an arm axis is overlapping the frame
+# while one at the hub is still 0.19m clear of it. StrikeClassifier reports
+# which of the two happened, so the log never claims contact the render does
+# not show.
+KILL_RADIUS = 0.45  # metres, centre to centre
 
 m = mujoco.MjModel.from_xml_path("evasive_drone_simulation.xml")
 d = mujoco.MjData(m)
@@ -100,7 +123,9 @@ mujoco.mj_forward(m, d)
 DRONE_MASS = m.body("drone").mass[0]
 controller = HoverController(HoverControllerConfig(target=HOME, drone_mass=DRONE_MASS))
 THREAT_POOL = 20  # Phase 3 keeps far more in the air at once than 1 or 2
-launcher = ThreatLauncher(m, [f"threat_{i}" for i in range(THREAT_POOL)])
+THREAT_BODIES = [f"threat_{i}" for i in range(THREAT_POOL)]
+launcher = ThreatLauncher(m, THREAT_BODIES)
+classifier = StrikeClassifier(m, "drone", THREAT_BODIES)
 tracker = ObjectTracker(horizon_seconds=3.0, samples=30)
 planner = EvasionPlanner()
 # Everything above the controller is fault-isolated: a planner that raises,
@@ -144,9 +169,16 @@ with viewer_context as viewer:
     in_flight = {}  # pool index -> shot number
     closest = {}  # shot number -> closest approach so far
     labels = {}  # shot number -> label (phase 3 generates these on the fly)
-    struck = set()  # shots that actually made contact, recorded on impact
+    struck = set()  # shots scored as kills, recorded the moment the radius breaks
+    strikes = {}  # shot number -> Strike: contact, or bubble entry only
     results = []
     reported = False
+
+    def verdict_for(shot_no: int) -> str:
+        """How a resolved shot reads in the summary."""
+        if shot_no not in struck:
+            return "evaded"
+        return f"HIT ({strikes[shot_no].kind})"
 
     # --- KPI accumulators ---
     arc_length = 0.0  # Kinematic Efficiency: total distance flown
@@ -217,15 +249,30 @@ with viewer_context as viewer:
                 threat = ThreatState.from_mujoco(d, *launcher.addresses[index])
                 gap = float(np.linalg.norm(threat.position - state.position))
                 closest[shot_no] = min(closest[shot_no], gap)
-                if gap < HIT_DISTANCE and shot_no not in struck:
+                if shot_no in struck:
+                    # Already scored, but keep measuring while it finishes its
+                    # pass: the kill fires on the first sample inside the
+                    # radius, which is not yet the closest the airframe comes.
+                    # A shot can register as a clean bubble entry and go on to
+                    # hit the frame two centimetres later.
+                    strike = classifier.classify(d, index)
+                    if strike.separation < strikes[shot_no].separation:
+                        upgraded = strike.contact and not strikes[shot_no].contact
+                        strikes[shot_no] = strike
+                        if upgraded:
+                            print(f"[{sim_time:6.2f}s]     shot {shot_no} goes on "
+                                  f"to strike the frame: {strike.description}")
+                elif gap < KILL_RADIUS:
                     struck.add(shot_no)
+                    strikes[shot_no] = classifier.classify(d, index)
                     print(f"[{sim_time:6.2f}s] *** HIT by shot {shot_no} "
-                          f"({labels.get(shot_no, '?')}) at {gap:.2f}m ***")
+                          f"({labels.get(shot_no, '?')}) at {gap:.2f}m "
+                          f"-- {strikes[shot_no].description} ***")
             for index in launcher.park_spent(d):
                 if index in in_flight:
                     shot_no = in_flight.pop(index)
                     gap = closest[shot_no]
-                    verdict = "HIT" if shot_no in struck else "evaded"
+                    verdict = verdict_for(shot_no)
                     results.append((shot_no, gap, verdict))
                     # Stay quiet once the summary has printed: the run is over and
                     # these are just leftovers finishing their arc.
@@ -297,20 +344,36 @@ with viewer_context as viewer:
                 # the shots that were mid-flight when the run ended.
                 for index, shot_no in in_flight.items():
                     results.append((shot_no, closest[shot_no],
-                                    "HIT" if shot_no in struck else "in flight"))
+                                    verdict_for(shot_no) if shot_no in struck
+                                    else "in flight"))
                 hits = len(struck)
                 mode = "evasion ON" if EVASION_ENABLED else "baseline (no evasion)"
                 print(f"\n=== Phase {PHASE} complete -- {mode} ===")
                 if PHASE == 3:
                     print(f"  TIME SURVIVED   : {sim_time:.2f} s")
+                    killer = next(iter(strikes))  # phase 3 ends on the first kill
+                    kill = strikes[killer]
+                    # Nothing follows the shot through, because the run stops
+                    # here -- so say so rather than implying it stayed clear.
+                    if kill.contact or FLY_ON:
+                        note = ""
+                    else:
+                        note = "  (the run stops here, unflown)"
+                    print(f"  ended by        : shot {killer} "
+                          f"({labels.get(killer, '?')}) -- {kill.description}{note}")
                     print(f"  threat seed     : {SEED}"
                           f"{'  (random)' if RANDOM_SEED else ''}")
                     print(f"  shots faced     : {fired}, of which {len(results)} resolved")
                     print(f"  volleys survived: {director.volleys_fired}  "
                           f"(intensity {100 * director.progress:.0f}% of the ramp)")
                 else:
+                    breakdown = ""
+                    if hits:
+                        contacts = sum(1 for s in strikes.values() if s.contact)
+                        breakdown = (f" ({contacts} airframe contact, "
+                                     f"{hits - contacts} bubble entry)")
                     print(f"  survival        : {len(results) - hits}/{len(results)} evaded, "
-                          f"{hits} hits")
+                          f"{hits} hits{breakdown}")
                 print(f"  distance flown  : {arc_length:.2f} m       (lower is better)")
                 print(f"  mean off home   : {distance_integral / max(sim_time, 1e-9):.2f} m "
                       f"(peak {furthest_from_home:.2f} m)   (lower is better)")
@@ -327,7 +390,8 @@ with viewer_context as viewer:
                 reported = True
                 # Headless stops here; with a window, linger so the aftermath is
                 # visible rather than the viewer disappearing on impact.
-                finish_at = sim_time + (LINGER_AFTER_END if viewer is not None else 0.0)
+                linger = LINGER_AFTER_END if viewer is not None else 0.0
+                finish_at = sim_time + max(linger, FLY_ON)
 
             step += 1
 
@@ -338,6 +402,14 @@ with viewer_context as viewer:
                 if remaining > 0:
                     time.sleep(remaining)
 
+        if FLY_ON and PHASE == 3 and strikes:
+            # Printed after the summary because that is when the answer exists.
+            resolved = strikes[next(iter(strikes))]
+            outcome = (f"went on to strike the frame, {abs(resolved.separation):.2f}m in"
+                       if resolved.contact else
+                       f"never touched the frame -- closest the airframe came "
+                       f"was {resolved.separation:.2f}m")
+            print(f"  flown on {FLY_ON:.1f}s   : {outcome}")
     finally:
         # Whatever happened above -- exception, closed window, end of run --
         # leave the motors holding a stable hover rather than whatever value

@@ -22,11 +22,12 @@ started, because every layer depended on the one below being trustworthy:
 7. **Supervision** — fault isolation, once there was enough machinery to fail.
 
 Two practices did most of the work. **Every layer was decoupled from MuJoCo**,
-so 116 tests run in under a second without a simulator — which is what made
-five rounds of tuning affordable rather than tedious. And **every claim was
-measured**: gains were chosen by timing step responses, the deferral margin by
-sweeping it across the full scenario, the emergency burst by sweeping 18
-threshold combinations. Nothing was kept because it seemed reasonable.
+so 121 tests run in under a second without a simulator, only the 5 checking
+kill geometry needing the model — which is what made five rounds of tuning
+affordable rather than tedious. And **every claim was measured**: gains were
+chosen by timing step responses, the deferral margin by sweeping it across the
+full scenario, the emergency burst by sweeping 18 threshold combinations.
+Nothing was kept because it seemed reasonable.
 
 The full record of what changed and why is in [TUNING.md](TUNING.md).
 

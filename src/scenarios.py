@@ -58,7 +58,7 @@ class Shot:
 MAX_SPAWN_DISTANCE = 14.0
 
 MISS = np.array([0.0, 3.0, 1.0])  # comfortably wide: should be ignored
-NICK = np.array([0.0, 0.35, 0.0])  # just inside the hit radius: a graze
+NICK = np.array([0.0, 0.35, 0.0])  # just inside the kill radius: a graze
 
 
 def aim_point(shot: Shot, state: DroneState, home: np.ndarray) -> np.ndarray:
